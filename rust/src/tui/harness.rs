@@ -654,6 +654,163 @@ mod tests {
         );
     }
 
+    #[track_caller]
+    fn assert_only_step(h: &TuiHarness, label: &str) {
+        let screen = h.rendered();
+        assert!(screen.contains(label), "missing {label}:\n{screen}");
+        assert_eq!(
+            screen.matches('┌').count(),
+            1,
+            "expected one step:\n{screen}"
+        );
+    }
+
+    #[test]
+    fn new_secret_compact_tab_and_shift_tab_retain_both_inputs() {
+        let fx = Fixture::new();
+        // One row below the collapsed threshold, and a smaller terminal.
+        for (width, height) in [(120, 30), (80, 24)] {
+            let mut h = TuiHarness::with_size(&fx.ctx, width, height);
+            h.press_ctrl('n');
+            h.type_str("prod/DRAFT");
+            assert_only_step(&h, "┌ path");
+            assert!(h.contains("prod/DRAFT_"), "{}", h.rendered());
+
+            h.press(KeyCode::Tab);
+            h.type_str("draft-value");
+            assert_only_step(&h, "┌ value");
+            let screen = h.rendered();
+            assert!(
+                screen.contains("draft-value_") && !screen.contains("prod/DRAFT"),
+                "{screen}"
+            );
+
+            h.press_event(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+            assert_only_step(&h, "┌ path");
+            let screen = h.rendered();
+            assert!(
+                screen.contains("prod/DRAFT_") && !screen.contains("draft-value"),
+                "{screen}"
+            );
+            h.press(KeyCode::Tab);
+            assert!(h.contains("draft-value_"), "{}", h.rendered());
+        }
+    }
+
+    #[test]
+    fn new_secret_two_rows_keep_label_and_input_readable_with_active_hint() {
+        let fx = Fixture::new();
+        let mut h = TuiHarness::with_size(&fx.ctx, 80, 2);
+        h.press_ctrl('n');
+        h.type_str("prod/TINY");
+        assert!(h.app.hint().is_some());
+        let screen = h.rendered();
+        let mut rows = screen.lines();
+        assert!(rows.next().unwrap().contains("path"), "{screen}");
+        assert!(rows.next().unwrap().contains("prod/TINY_"), "{screen}");
+
+        h.press(KeyCode::Tab);
+        h.type_str("tiny-text");
+        let screen = h.rendered();
+        assert!(
+            screen.contains("value") && screen.contains("tiny-text_"),
+            "{screen}"
+        );
+        h.press(KeyCode::BackTab);
+        assert!(h.contains("prod/TINY_"), "{}", h.rendered());
+    }
+
+    const BASIC_INPUTS: [&str; 5] = [
+        "prod/DEMO",
+        "test-data",
+        "demo note",
+        "dev,local",
+        "https://demo.test",
+    ];
+
+    fn fill_basic_fields(h: &mut TuiHarness) {
+        h.press_ctrl('n');
+        for text in BASIC_INPUTS {
+            h.type_str(text);
+            assert!(h.contains(text), "missing {text}:\n{}", h.rendered());
+            h.press(KeyCode::Tab);
+        }
+        assert!(h.contains("more options"), "{}", h.rendered());
+    }
+
+    #[test]
+    fn new_secret_full_form_returns_on_collapse_at_height_thresholds() {
+        let fx = Fixture::new();
+        // Exactly enough rows for the basic fields, then one short of all fields.
+        for height in [31, 39] {
+            let mut h = TuiHarness::with_size(&fx.ctx, 120, height);
+            fill_basic_fields(&mut h);
+            assert!(h.contains("[ submit ]"), "{}", h.rendered());
+            h.press(KeyCode::Enter);
+            assert_only_step(&h, "more options");
+            h.press(KeyCode::Char(' '));
+            let screen = h.rendered();
+            assert!(screen.contains("[ submit ]"), "{screen}");
+            for text in BASIC_INPUTS {
+                assert!(
+                    screen.contains(text),
+                    "missing {text} at height {height}:\n{screen}"
+                );
+            }
+            assert!(!screen.contains("┌ totp"), "{screen}");
+        }
+    }
+
+    #[test]
+    fn new_secret_compact_traverses_advanced_fields_and_skips_them_after_collapse() {
+        let fx = Fixture::new();
+        let mut h = TuiHarness::with_size(&fx.ctx, 80, 12);
+        fill_basic_fields(&mut h);
+        assert_only_step(&h, "more options");
+        h.press(KeyCode::Enter);
+        for label in ["┌ totp", "┌ env_key", "┌ expires_at", "[ submit ]"] {
+            h.press(KeyCode::Tab);
+            assert_only_step(&h, label);
+        }
+        for label in ["┌ expires_at", "┌ env_key", "┌ totp", "more options"] {
+            h.press(KeyCode::BackTab);
+            assert_only_step(&h, label);
+        }
+        h.press(KeyCode::Enter);
+        h.press(KeyCode::Tab);
+        assert_only_step(&h, "[ submit ]");
+        h.press(KeyCode::BackTab);
+        assert_only_step(&h, "more options");
+    }
+
+    #[test]
+    fn new_secret_invalid_submit_reopens_and_focuses_hidden_field() {
+        let fx = Fixture::new();
+        let mut h = TuiHarness::with_size(&fx.ctx, 120, 31);
+        fill_basic_fields(&mut h);
+        h.press(KeyCode::Enter);
+        h.press(KeyCode::Tab); // totp
+        h.press(KeyCode::Tab); // env_key
+        h.type_str("1BAD");
+        // Going backwards bypasses leave-time validation. Hide the error
+        // behind More options before submitting the now full-sized form.
+        h.press(KeyCode::BackTab);
+        h.press(KeyCode::BackTab);
+        h.press(KeyCode::Enter);
+        let screen = h.rendered();
+        assert!(
+            !screen.contains("1BAD") && screen.contains("[ submit ]"),
+            "{screen}"
+        );
+        h.press_ctrl('w');
+        assert_only_step(&h, "┌ env_key");
+        let screen = h.rendered();
+        assert!(
+            screen.contains("env-key must start") && screen.contains("1BAD_"),
+            "{screen}"
+        );
+    }
+
     /// hm-agw: the new-secret form opens with the advanced fields (totp,
     /// env_key, expires_at) collapsed behind the "more options" row;
     /// they only render after the toggle is expanded.
@@ -691,6 +848,18 @@ mod tests {
             "advanced field rows should render after expanding:\n{}",
             h.rendered()
         );
+        // At exactly 40 rows, titles alone do not prove that the bordered
+        // fields have room for text. Check their interiors in the same frame.
+        let screen = h.rendered();
+        for text in [
+            "prod/NEW_KEY",
+            "otpauth://",
+            "STRIPE_KEY",
+            "never",
+            "[ submit ]",
+        ] {
+            assert!(screen.contains(text), "missing {text}:\n{screen}");
+        }
     }
 
     #[test]

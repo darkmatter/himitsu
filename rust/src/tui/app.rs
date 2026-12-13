@@ -19,7 +19,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use crate::cli::Context;
 pub use crate::tui::hint::Hint;
 use crate::tui::keymap::{CHORD_TIMEOUT, Dispatch, KeyAction, KeyMap};
-use crate::tui::layout::{CONFIRM_POPUP_HEIGHT, CONFIRM_POPUP_WIDTH, centered_length_rect};
+use crate::tui::layout::{CONFIRM_POPUP_HEIGHT, CONFIRM_POPUP_WIDTH,CANVAS_MIN_HEIGHT, FOOTER_HEIGHT, centered_length_rect};
 use crate::tui::theme;
 pub use crate::tui::toast::{Toast, ToastKind};
 use crate::tui::views::help::{HelpAction, HelpView};
@@ -698,33 +698,22 @@ impl App {
         {
             self.toast = None;
         }
-        if let Some(t) = self.toast.as_ref() {
-            let area = frame.area();
-            if area.height > 0 {
-                let strip = Rect {
-                    x: area.x,
-                    y: area.y + area.height - 1,
-                    width: area.width,
-                    height: 1,
-                };
-                // Clear first so the underlying view's footer doesn't bleed
-                // through on rows shorter than the toast.
+        let area = frame.area();
+        // When the centered form has no bottom margin, the last row is
+        // its editor, validation message or shortcuts, not an ambient strip.
+        let form_uses_strip = matches!(self.view, View::NewSecret(_))
+            && area.height < CANVAS_MIN_HEIGHT + 2 * FOOTER_HEIGHT;
+        if !area.is_empty() && !form_uses_strip {
+            let strip = Rect {
+                y: area.bottom() - 1,
+                height: 1,
+                ..area
+            };
+            if let Some(t) = self.toast.as_ref() {
+                // Clear first so the view's footer doesn't bleed through.
                 frame.render_widget(Clear, strip);
                 t.render(frame, strip);
-            }
-        } else if let Some(h) = self.hint.as_ref() {
-            // Hint is suppressed whenever a toast is active so the two
-            // bottom-row surfaces never fight for the same cells. Toasts
-            // are transient (3s TTL); the hint reappears as soon as the
-            // toast clears.
-            let area = frame.area();
-            if area.height > 0 {
-                let strip = Rect {
-                    x: area.x,
-                    y: area.y + area.height - 1,
-                    width: area.width,
-                    height: 1,
-                };
+            } else if let Some(h) = self.hint.as_ref() {
                 h.render(frame, strip);
             }
         }

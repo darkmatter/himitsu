@@ -29,14 +29,13 @@
 //! correct the input.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 
-use super::standard_canvas;
-
 use crate::tui::layout::{
+    CANVAS_MARGIN, CANVAS_MAX_HEIGHT, CANVAS_MAX_WIDTH, CANVAS_MIN_HEIGHT, CANVAS_MIN_WIDTH,
     CONFIRM_POPUP_HEIGHT, CONFIRM_POPUP_WIDTH, FOOTER_HEIGHT, FORM_FIELD_HEIGHT, HEADER_HEIGHT,
-    centered_length_rect,
+    centered_bounded_rect, centered_length_rect,
 };
 use crate::tui::theme;
 use ratatui::Frame;
@@ -120,6 +119,10 @@ impl Step {
         Step::Submit,
     ];
 
+    fn is_advanced(self) -> bool {
+        matches!(self, Self::Totp | Self::EnvKey | Self::ExpiresAt)
+    }
+
     fn index(self) -> usize {
         Self::ORDER
             .iter()
@@ -130,7 +133,7 @@ impl Step {
     fn next(self, more_options_open: bool) -> Step {
         let i = self.index();
         let candidate = Self::ORDER[(i + 1) % Self::ORDER.len()];
-        if !more_options_open && matches!(candidate, Step::Totp | Step::EnvKey | Step::ExpiresAt) {
+        if !more_options_open && candidate.is_advanced() {
             // Skip advanced fields when collapsed; jump to Submit.
             Step::Submit
         } else {
@@ -141,7 +144,7 @@ impl Step {
     fn prev(self, more_options_open: bool) -> Step {
         let i = self.index();
         let candidate = Self::ORDER[(i + Self::ORDER.len() - 1) % Self::ORDER.len()];
-        if !more_options_open && matches!(candidate, Step::Totp | Step::EnvKey | Step::ExpiresAt) {
+        if !more_options_open && candidate.is_advanced() {
             // Skip advanced fields when collapsed; jump to MoreOptions.
             Step::MoreOptions
         } else {
@@ -571,9 +574,7 @@ impl NewSecretView {
                 self.more_options_open = !self.more_options_open;
                 // If collapsing while focus would be on a hidden field,
                 // snap back to MoreOptions.
-                if !self.more_options_open
-                    && matches!(self.step, Step::Totp | Step::EnvKey | Step::ExpiresAt)
-                {
+                if !self.more_options_open && self.step.is_advanced() {
                     self.step = Step::MoreOptions;
                 }
                 NewSecretAction::None
@@ -686,7 +687,7 @@ impl NewSecretView {
                 self.step = step;
                 // Auto-expand if the failing field is an advanced field
                 // that is currently hidden behind the collapsed toggle.
-                if matches!(step, Step::Totp | Step::EnvKey | Step::ExpiresAt) {
+                if step.is_advanced() {
                     self.more_options_open = true;
                 }
                 return Err(NewSecretAction::None);
@@ -730,100 +731,68 @@ impl NewSecretView {
     // ── Drawing ────────────────────────────────────────────────────────
 
     pub fn draw(&mut self, frame: &mut Frame<'_>) {
-        let area = standard_canvas(frame.area());
-
-        // Build constraints dynamically based on whether advanced
-        // fields are visible.
-        let mut constraints = vec![
-            Constraint::Length(HEADER_HEIGHT),     // header
-            Constraint::Length(FORM_FIELD_HEIGHT), // path
-            Constraint::Min(FORM_FIELD_HEIGHT),    // value
-            Constraint::Length(FORM_FIELD_HEIGHT), // description
-            Constraint::Length(FORM_FIELD_HEIGHT), // tags
-            Constraint::Length(FORM_FIELD_HEIGHT), // url
-            Constraint::Length(FORM_FIELD_HEIGHT), // more options toggle
-        ];
-        if self.more_options_open {
-            constraints.push(Constraint::Length(FORM_FIELD_HEIGHT)); // totp
-            constraints.push(Constraint::Length(FORM_FIELD_HEIGHT)); // env_key
-            constraints.push(Constraint::Length(FORM_FIELD_HEIGHT)); // expires_at
+        if frame.area().is_empty() {
+            return;
         }
-        constraints.push(Constraint::Length(FORM_FIELD_HEIGHT)); // submit button
-        constraints.push(Constraint::Length(FOOTER_HEIGHT)); // footer
 
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints(constraints)
-            .split(area);
+        let steps = Step::ORDER
+            .iter()
+            .copied()
+            .filter(|step| self.more_options_open || !step.is_advanced());
+        let required =
+            HEADER_HEIGHT + FORM_FIELD_HEIGHT * steps.clone().count() as u16 + FOOTER_HEIGHT;
+        // The expanded form needs more rows than the standard canvas cap.
+        // Keep the shared margins and width, raising only this view's cap.
+        let area = centered_bounded_rect(
+            frame.area(),
+            CANVAS_MIN_WIDTH,
+            CANVAS_MIN_HEIGHT,
+            CANVAS_MAX_WIDTH,
+            CANVAS_MAX_HEIGHT.max(required),
+            CANVAS_MARGIN,
+        );
 
-        let mut i = 0;
-        self.draw_header(frame, chunks[i]);
-        i += 1;
-        self.draw_path_field(frame, chunks[i]);
-        i += 1;
-        self.draw_value_field(frame, chunks[i]);
-        i += 1;
-        self.draw_single_line(
-            frame,
-            chunks[i],
-            Step::Description,
-            " description ",
-            &self.description,
-            "human-readable note (optional)",
-        );
-        i += 1;
-        self.draw_single_line(
-            frame,
-            chunks[i],
-            Step::Tags,
-            " tags ",
-            &self.tags,
-            "comma-separated, e.g. pci,stripe",
-        );
-        i += 1;
-        self.draw_single_line(
-            frame,
-            chunks[i],
-            Step::Url,
-            " url ",
-            &self.url,
-            "https://example.com",
-        );
-        i += 1;
-        self.draw_more_options_toggle(frame, chunks[i]);
-        i += 1;
-        if self.more_options_open {
-            self.draw_single_line(
-                frame,
-                chunks[i],
-                Step::Totp,
-                " totp ",
-                &self.totp,
-                "otpauth://... or base32 secret",
-            );
-            i += 1;
-            self.draw_single_line(
-                frame,
-                chunks[i],
-                Step::EnvKey,
-                " env_key ",
-                &self.env_key,
-                "STRIPE_KEY",
-            );
-            i += 1;
-            self.draw_single_line(
-                frame,
-                chunks[i],
-                Step::ExpiresAt,
-                " expires_at ",
-                &self.expires_at,
-                "never | 30d | 6mo | 2027-01-01T00:00:00Z",
-            );
-            i += 1;
+        // Give up the header first, then the shortcuts. A validation error
+        // can still share two rows with an inline editor.
+        let header = if area.height >= HEADER_HEIGHT + FORM_FIELD_HEIGHT + FOOTER_HEIGHT {
+            HEADER_HEIGHT
+        } else {
+            0
+        };
+        let footer = if area.height >= FORM_FIELD_HEIGHT + FOOTER_HEIGHT
+            || (self.status.is_some() && area.height > FOOTER_HEIGHT)
+        {
+            FOOTER_HEIGHT
+        } else {
+            0
+        };
+        let [header, fields, footer] = Layout::vertical([
+            Constraint::Length(header),
+            Constraint::Min(1),
+            Constraint::Length(footer),
+        ])
+        .areas(area);
+        if !header.is_empty() {
+            self.draw_header(frame, header);
         }
-        self.draw_submit_button(frame, chunks[i]);
-        i += 1;
-        self.draw_footer(frame, chunks[i]);
+        if let Some(surplus) = area.height.checked_sub(required) {
+            let mut y = fields.y;
+            for step in steps {
+                let height = FORM_FIELD_HEIGHT + if step == Step::Value { surplus } else { 0 };
+                let field = Rect {
+                    y,
+                    height,
+                    ..fields
+                };
+                self.draw_step(frame, field, step);
+                y += height;
+            }
+        } else {
+            self.draw_step(frame, fields, self.step);
+        }
+        if !footer.is_empty() {
+            self.draw_footer(frame, footer);
+        }
 
         // Modal overlay paints last so it sits above the form.
         if let Some(focused) = self.confirm_exit {
@@ -841,67 +810,128 @@ impl NewSecretView {
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
-    fn draw_more_options_toggle(&self, frame: &mut Frame<'_>, area: Rect) {
-        let focused = self.step == Step::MoreOptions;
-        let arrow = if self.more_options_open { "▾" } else { "▸" };
-        let label = if self.more_options_open {
-            format!(" {arrow} more options ")
-        } else {
-            format!(" {arrow} more options (totp, env_key, expires_at) ")
-        };
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(label)
-            .title_style(Style::default().fg(theme::border_label()))
-            .border_style(Self::border_style(focused));
-        let hint = if self.more_options_open {
-            "press enter or space to collapse"
-        } else {
-            "press enter or space to expand"
-        };
-        let para = Self::field_paragraph("", hint, focused).block(block);
-        frame.render_widget(para, area);
-    }
-
-    fn draw_single_line(
-        &self,
-        frame: &mut Frame<'_>,
-        area: Rect,
-        step: Step,
-        title: &str,
-        content: &str,
-        placeholder: &str,
-    ) {
+    fn draw_step(&self, frame: &mut Frame<'_>, area: Rect, step: Step) {
         let focused = self.step == step;
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(title.to_string())
-            .title_style(Style::default().fg(theme::border_label()))
-            .border_style(Self::border_style(focused));
-        let para = Self::field_paragraph(content, placeholder, focused).block(block);
-        frame.render_widget(para, area);
+        let border = Self::border_style(focused);
+        let (title, content, placeholder) = match step {
+            Step::Path => (" path ", &self.path, "prod/api/STRIPE_KEY"),
+            Step::Value => (
+                " value ",
+                &self.value,
+                "value here — Enter inserts a newline",
+            ),
+            Step::Description => (
+                " description ",
+                &self.description,
+                "human-readable note (optional)",
+            ),
+            Step::Tags => (" tags ", &self.tags, "comma-separated, e.g. pci,stripe"),
+            Step::Url => (" url ", &self.url, "https://example.com"),
+            Step::Totp => (" totp ", &self.totp, "otpauth://... or base32 secret"),
+            Step::EnvKey => (" env_key ", &self.env_key, "STRIPE_KEY"),
+            Step::ExpiresAt => (
+                " expires_at ",
+                &self.expires_at,
+                "never | 30d | 6mo | 2027-01-01T00:00:00Z",
+            ),
+            Step::MoreOptions => {
+                let (title, hint) = if self.more_options_open {
+                    (" ▾ more options ", "press enter or space to collapse")
+                } else {
+                    (
+                        " ▸ more options (totp, env_key, expires_at) ",
+                        "press enter or space to expand",
+                    )
+                };
+                if area.height == 1 {
+                    frame.render_widget(Span::styled(title.trim(), border), area);
+                } else {
+                    let body = Self::field_body(frame, area, title, border);
+                    frame.render_widget(Span::styled(hint, border), body);
+                }
+                return;
+            }
+            Step::Submit => {
+                let body = Self::field_body(frame, area, "", border);
+                let style = if focused {
+                    border.add_modifier(Modifier::BOLD)
+                } else {
+                    border
+                };
+                let button =
+                    Paragraph::new(Span::styled("[ submit ]", style)).alignment(Alignment::Center);
+                frame.render_widget(button, body);
+                return;
+            }
+        };
+
+        let body = Self::field_body(frame, area, title, border);
+        if !focused && content.is_empty() {
+            let hint = Span::styled(placeholder, Style::default().fg(theme::muted()));
+            frame.render_widget(hint, body);
+            return;
+        }
+
+        let paragraph = if step == Step::Value {
+            // The editor appends at the end. Keep the current line in view
+            // even when there is only one row inside the field.
+            let value = if focused {
+                let mut lines: Vec<_> = content
+                    .rsplit('\n')
+                    .take(usize::from(body.height))
+                    .map(Line::from)
+                    .collect();
+                // rsplit includes the empty line after a trailing Enter.
+                lines[0].push_span("_");
+                lines.reverse();
+                Paragraph::new(lines)
+            } else {
+                Paragraph::new(content.as_str())
+            };
+            value.wrap(Wrap { trim: false })
+        } else {
+            let mut line = Line::from(content.as_str());
+            if focused {
+                if step == Step::Path
+                    && let Some(suffix) = self.path_completion_suffix()
+                {
+                    line.push_span(Span::styled(suffix, Style::default().fg(theme::muted())));
+                }
+                line.push_span("_");
+            }
+            Paragraph::new(line)
+        };
+        frame.render_widget(paragraph, body);
     }
 
-    fn draw_path_field(&self, frame: &mut Frame<'_>, area: Rect) {
-        let focused = self.step == Step::Path;
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(" path ")
-            .title_style(Style::default().fg(theme::border_label()))
-            .border_style(Self::border_style(focused));
-
-        let para = if focused && !self.path.is_empty() {
-            let mut spans = vec![Span::raw(self.path.clone())];
-            if let Some(suffix) = self.path_completion_suffix() {
-                spans.push(Span::styled(suffix, Style::default().fg(theme::muted())));
+    /// Never spend the last editable row on borders. With two rows the
+    /// title occupies the top edge; with one, put it beside the input.
+    fn field_body(frame: &mut Frame<'_>, mut area: Rect, title: &str, border: Style) -> Rect {
+        if area.height == 1 {
+            let label = Span::styled(title.trim_start(), border);
+            let width = label.width() as u16;
+            if width < area.width {
+                frame.render_widget(label, area);
+                area.x += width;
+                area.width -= width;
             }
-            spans.push(Span::raw("_"));
-            Paragraph::new(Line::from(spans))
-        } else {
-            Self::field_paragraph(&self.path, "prod/api/STRIPE_KEY", focused)
+            return area;
         }
-        .block(block);
-        frame.render_widget(para, area);
+        let borders = if area.width <= 2 {
+            Borders::NONE
+        } else if area.height < FORM_FIELD_HEIGHT {
+            Borders::TOP
+        } else {
+            Borders::ALL
+        };
+        let block = Block::default()
+            .borders(borders)
+            .title(title)
+            .title_style(Style::default().fg(theme::border_label()))
+            .border_style(border);
+        let body = block.inner(area);
+        frame.render_widget(block, area);
+        body
     }
 
     fn path_completion_suffix(&self) -> Option<String> {
@@ -914,39 +944,6 @@ impl NewSecretView {
             .map(|candidate| candidate[self.path.len()..].to_string())
     }
 
-    fn draw_value_field(&self, frame: &mut Frame<'_>, area: Rect) {
-        let focused = self.step == Step::Value;
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(" value ")
-            .title_style(Style::default().fg(theme::border_label()))
-            .border_style(Self::border_style(focused));
-        let para =
-            Self::field_paragraph(&self.value, "value here — Enter inserts a newline", focused)
-                .block(block)
-                .wrap(Wrap { trim: false });
-        frame.render_widget(para, area);
-    }
-
-    /// Build the paragraph body shared by every field: muted placeholder
-    /// when empty + unfocused, otherwise the buffer with a trailing cursor
-    /// while focused. Centralised so the placeholder behaviour is uniform
-    /// across single-line and multi-line inputs.
-    fn field_paragraph<'a>(content: &'a str, placeholder: &'a str, focused: bool) -> Paragraph<'a> {
-        if !focused && content.is_empty() {
-            Paragraph::new(Line::from(Span::styled(
-                placeholder,
-                Style::default().fg(theme::muted()),
-            )))
-        } else {
-            let mut text = content.to_string();
-            if focused {
-                text.push('_');
-            }
-            Paragraph::new(text)
-        }
-    }
-
     fn border_style(focused: bool) -> Style {
         if focused {
             Style::default().fg(theme::accent())
@@ -955,32 +952,18 @@ impl NewSecretView {
         }
     }
 
-    /// Submit-button row. Same 3-row footprint as a text field so the layout
-    /// above stays stable; only the contents and border colour change with
-    /// focus.
-    fn draw_submit_button(&self, frame: &mut Frame<'_>, area: Rect) {
-        let focused = self.step == Step::Submit;
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Self::border_style(focused));
-        let label_style = if focused {
-            Style::default()
-                .fg(theme::accent())
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(theme::muted())
-        };
-        let para = Paragraph::new(Line::from(Span::styled("[ submit ]", label_style)))
-            .alignment(Alignment::Center)
-            .block(block);
-        frame.render_widget(para, area);
-    }
-
     /// Centered "unsaved changes" popup. Painted on top of the form when the
     /// user presses Esc with at least one populated field.
     fn draw_confirm_exit(&self, frame: &mut Frame<'_>, focused: ConfirmButton) {
         let area = centered_length_rect(frame.area(), CONFIRM_POPUP_WIDTH, CONFIRM_POPUP_HEIGHT);
         frame.render_widget(Clear, area);
+        if area.height < FORM_FIELD_HEIGHT {
+            let style = Self::border_style(true);
+            let body = Self::field_body(frame, area, " unsaved changes ", style);
+            let button = Span::styled(focused.label(), style.add_modifier(Modifier::BOLD));
+            frame.render_widget(button, body);
+            return;
+        }
 
         let block = Block::default()
             .borders(Borders::ALL)
@@ -994,23 +977,21 @@ impl NewSecretView {
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
-        let rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1), // top pad
-                Constraint::Length(1), // body
-                Constraint::Length(1), // pad
-                Constraint::Length(1), // buttons
-                Constraint::Min(0),
-            ])
-            .split(inner);
+        let [_, message, _, actions, _] = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(u16::from(inner.height >= 2)),
+            Constraint::Length(u16::from(inner.height >= 3)),
+            Constraint::Length(1),
+            Constraint::Fill(1),
+        ])
+        .areas(inner);
 
         let body = Paragraph::new(Line::from(Span::styled(
             "save the new secret, discard, or keep editing?",
             Style::default().fg(theme::footer_text()),
         )))
         .alignment(Alignment::Center);
-        frame.render_widget(body, rows[1]);
+        frame.render_widget(body, message);
 
         let buttons: Vec<Span<'_>> = ConfirmButton::ORDER
             .iter()
@@ -1032,14 +1013,14 @@ impl NewSecretView {
             .collect();
         frame.render_widget(
             Paragraph::new(Line::from(buttons)).alignment(Alignment::Center),
-            rows[3],
+            actions,
         );
     }
 
     fn draw_footer(&self, frame: &mut Frame<'_>, area: Rect) {
         let line = if let Some(msg) = &self.status {
             Line::from(Span::styled(
-                msg.clone(),
+                msg.as_str(),
                 Style::default().fg(theme::danger()),
             ))
         } else {
