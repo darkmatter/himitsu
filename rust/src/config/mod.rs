@@ -1093,6 +1093,10 @@ mod tests {
     #[test]
     fn config_load_returns_default_when_missing() {
         let tmp = tempfile::tempdir().unwrap();
+        // Config::load reads HIMITSU_* overrides even when the file is absent.
+        let _guard = crate::config::outputs::outputs_mut::HIMITSU_CONFIG_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let cfg = Config::load(&tmp.path().join("nonexistent.yaml")).unwrap();
         assert!(cfg.default_store.is_none());
     }

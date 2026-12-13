@@ -1134,17 +1134,32 @@ mod tests {
     fn shift_r_rekeys_and_updates_status() {
         let km = KeyMap::default();
         let (_dir, ctx, path) = seeded_store_with_secret();
-        let before = store::read_secret_meta(&ctx.store, &path).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let before = store::read_secret(&ctx.store, &path).unwrap();
+
+        // Shift+R skips secrets whose recipients are already current.
+        let new_recipient = ::age::x25519::Identity::generate();
+        std::fs::write(
+            ctx.store.join(".himitsu/recipients/new.pub"),
+            format!("{}\n", new_recipient.to_public()),
+        )
+        .unwrap();
         let mut view =
             SecretViewerView::new(&ctx, "test/repo".into(), ctx.store.clone(), path.clone());
+        let original = view.read_decoded().unwrap().data;
+
         view.on_key(shift('R'), &km);
-        match &view.status {
-            Some((msg, StatusKind::Info)) => assert!(msg.contains("rekeyed")),
-            other => panic!("expected info status, got {other:?}"),
-        }
-        let after = store::read_secret_meta(&ctx.store, &path).unwrap();
-        assert_ne!(before.lastmodified, after.lastmodified);
+        let Some((msg, StatusKind::Info)) = &view.status else {
+            panic!("expected a rekey info status");
+        };
+        assert!(msg.contains("rekeyed 1 secret"));
+
+        let after = store::read_secret(&ctx.store, &path).unwrap();
+        assert!(before != after, "rekey did not replace the ciphertext");
+        let plaintext = age::decrypt(&after, &new_recipient).unwrap();
+        assert!(
+            secret_value::decode(&plaintext).data == original,
+            "rekey changed the value"
+        );
     }
 
     #[test]

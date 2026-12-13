@@ -11,8 +11,14 @@ use crate::error::Result;
 pub struct SyncArgs {
     /// Store slug to sync (e.g. org/repo). If omitted, syncs all stores.
     pub store: Option<String>,
-    /// Skip the rekey step after pulling.
-    #[arg(long)]
+    /// Re-encrypt secrets whose stored recipients differ after pulling.
+    ///
+    /// Rekeying rewrites ciphertext for every matched secret, so it is opt-in
+    /// to avoid needless commits and conflicts during routine syncs.
+    #[arg(long, conflicts_with = "no_rekey")]
+    pub rekey: bool,
+    /// Legacy no-op retained for scripts that explicitly skipped rekeying.
+    #[arg(long, hide = true, conflicts_with = "rekey")]
     pub no_rekey: bool,
 }
 
@@ -69,13 +75,14 @@ pub fn run(args: SyncArgs, ctx: &Context) -> Result<()> {
             }
             PullOutcome::Failed(e) => {
                 eprintln!("warning: pull failed for '{slug}': {e}");
-                false
+                continue;
             }
         };
 
-        // Optionally rekey secrets for the current recipient set
-        let rekey_count = if !args.no_rekey {
-            match rekey::rekey_store(&store_ctx, None) {
+        // Rekey only when explicitly requested: age encryption produces fresh
+        // ciphertext, so routine rekeying makes every secret conflict-prone.
+        let rekey_count = if args.rekey {
+            match rekey::rekey_store(&store_ctx, None, false) {
                 Ok(n) => n,
                 Err(e) => {
                     eprintln!("warning: rekey failed for '{slug}': {e}");
@@ -94,10 +101,10 @@ pub fn run(args: SyncArgs, ctx: &Context) -> Result<()> {
         }
 
         let pull_label = if pulled { "pulled" } else { "skipped pull" };
-        if args.no_rekey {
-            println!("{slug}: {pull_label}");
-        } else {
+        if args.rekey {
             println!("{slug}: {pull_label}, {rekey_count} secret(s) rekeyed");
+        } else {
+            println!("{slug}: {pull_label}");
         }
     }
 

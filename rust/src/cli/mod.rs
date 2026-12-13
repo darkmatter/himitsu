@@ -447,7 +447,7 @@ pub enum Command {
     /// List secrets in the store (or all stores if none resolved).
     Ls(ls::LsArgs),
 
-    /// Re-encrypt secrets for current recipients.
+    /// Re-encrypt secrets whose stored recipients differ from current recipients.
     Rekey(rekey::RekeyArgs),
 
     /// (Deprecated) Re-encrypt secrets. Use `rekey` instead.
@@ -461,7 +461,7 @@ pub enum Command {
     /// Join a store by adding your own age key to its recipient list.
     Join(join::JoinArgs),
 
-    /// Sync stores: pull from git remote and optionally rekey drifted secrets.
+    /// Sync stores: pull from git remote and optionally rekey recipient drift.
     Sync(sync::SyncArgs),
 
     /// Search secrets across all known projects.

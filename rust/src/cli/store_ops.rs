@@ -91,16 +91,15 @@ pub fn delete_secret(ctx: &Context, path: &str) -> Result<()> {
     })
 }
 
-/// Re-encrypt secrets for the store's current recipient list (optionally
-/// narrowed to a path prefix), then run the chain. Returns the number of
-/// secrets rekeyed.
+/// Re-encrypt recipient-drifted secrets for the store (optionally narrowed to
+/// a path prefix), then run the chain. Returns the number of secrets rekeyed.
 pub fn rekey(ctx: &Context, path_prefix: Option<&str>) -> Result<usize> {
     let msg = match path_prefix {
         Some(p) => format!("rekey {p}"),
         None => "rekey".to_string(),
     };
     run_mutation(ctx, &msg, false, || {
-        super::rekey::rekey_store(ctx, path_prefix)
+        super::rekey::rekey_store(ctx, path_prefix, false)
     })
 }
 

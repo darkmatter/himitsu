@@ -9,26 +9,26 @@ use crate::remote::store;
 /// Re-encrypt secrets for the current recipient set.
 #[derive(Debug, Args)]
 pub struct RekeyArgs {
-    /// Path prefix to filter which secrets to re-encrypt. If omitted, re-encrypts all.
+    /// Path prefix to filter which secrets to re-encrypt. If omitted, checks all.
     pub path: Option<String>,
-    /// Reserved; rekey currently always re-encrypts matched secrets.
+    /// Re-encrypt every matched secret, even when its recipients are current.
     #[arg(long)]
     pub force: bool,
 }
 
 /// Re-encrypt secrets in `ctx.store` for the current recipient set.
 ///
-/// Returns the count of re-encrypted secrets.
+/// By default, only secrets whose stored recipient metadata differs from the
+/// effective recipient set are rewritten. `force` re-encrypts every matched
+/// secret. Returns the count of re-encrypted secrets.
 /// `path_prefix`, if given, limits re-encryption to secrets under that prefix.
-///
-/// Note: `args.force` is accepted for forward-compat (future no-op detection)
-/// but currently all matched secrets are always re-encrypted.
-pub fn rekey_store(ctx: &Context, path_prefix: Option<&str>) -> Result<usize> {
+pub fn rekey_store(ctx: &Context, path_prefix: Option<&str>, force: bool) -> Result<usize> {
     let identities = ctx.load_identities()?;
     let recipients = age::collect_recipients(&ctx.store, ctx.recipients_path.as_deref())?;
     if recipients.is_empty() {
         return Err(HimitsuError::Recipient("no recipients found".into()));
     }
+    let recipient_names: Vec<String> = recipients.iter().map(ToString::to_string).collect();
 
     let all_paths = store::list_secrets(&ctx.store, None)?;
     let paths_to_process: Vec<String> = match path_prefix {
@@ -44,6 +44,12 @@ pub fn rekey_store(ctx: &Context, path_prefix: Option<&str>) -> Result<usize> {
 
     let mut count = 0;
     for path in &paths_to_process {
+        let mut current_recipients = store::read_secret_meta(&ctx.store, path)?.recipients;
+        current_recipients.sort();
+        current_recipients.dedup();
+        if !force && current_recipients == recipient_names {
+            continue;
+        }
         let payload = store::read_secret_payload(&ctx.store, path)?;
         let plaintext = match age::decrypt_with_identities(&payload.ciphertext, &identities) {
             Ok(plaintext) => plaintext,
@@ -73,7 +79,7 @@ pub fn rekey_store(ctx: &Context, path_prefix: Option<&str>) -> Result<usize> {
 }
 
 pub fn run(args: RekeyArgs, ctx: &Context) -> Result<()> {
-    let count = rekey_store(ctx, args.path.as_deref())?;
+    let count = rekey_store(ctx, args.path.as_deref(), args.force)?;
     let recipients = age::collect_recipients(&ctx.store, ctx.recipients_path.as_deref())?;
     println!(
         "Re-encrypted {count} secret(s) for {} recipient(s)",

@@ -1157,10 +1157,10 @@ fn ls_filters_by_prefix() {
         .stdout(predicate::str::contains("B_KEY"));
 }
 
-// ============ rekey (re-encrypt) tests ============
+// ============ rekey tests ============
 
 #[test]
-fn rekey_re_encrypts_secrets() {
+fn rekey_only_re_encrypts_secrets_with_recipient_drift() {
     let (home, store) = setup();
     let s = store_flag(&store);
 
@@ -1173,6 +1173,34 @@ fn rekey_re_encrypts_secrets() {
     himitsu()
         .env("HIMITSU_CONFIG", home.path().join("config.yaml"))
         .args(["--store", &s, "rekey"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Re-encrypted 0 secret"));
+
+    himitsu()
+        .env("HIMITSU_CONFIG", home.path().join("config.yaml"))
+        .args([
+            "--store",
+            &s,
+            "recipient",
+            "add",
+            "teammate",
+            "--age-key",
+            "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p",
+        ])
+        .assert()
+        .success();
+
+    himitsu()
+        .env("HIMITSU_CONFIG", home.path().join("config.yaml"))
+        .args(["--store", &s, "rekey"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Re-encrypted 1 secret"));
+
+    himitsu()
+        .env("HIMITSU_CONFIG", home.path().join("config.yaml"))
+        .args(["--store", &s, "rekey", "--force"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Re-encrypted 1 secret"));
@@ -1855,33 +1883,85 @@ fn sync_no_stores_shows_hint() {
 
 #[test]
 fn sync_specific_store() {
-    // Syncing a named store slug succeeds and mentions it in output.
-    let (home, store) = setup();
-    let s = store_flag(&store);
-    create_remote_store(&home, "acme/vault");
+    let (home, _store) = setup();
+    let bare = setup_synced_store(&home, "acme", "vault");
+    let checkout = home.path().join("state/stores/acme/vault");
+    make_store_behind(&bare, &checkout);
+
     himitsu()
         .env("HIMITSU_CONFIG", home.path().join("config.yaml"))
-        .args(["--store", &s, "sync", "acme/vault"])
+        .args(["sync", "acme/vault"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("acme/vault"));
+        .stdout("acme/vault: pulled\n")
+        .stderr(predicate::str::contains("pull failed").not());
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("extra.txt")).unwrap(),
+        "extra\n"
+    );
 }
 
 #[test]
-fn sync_no_rekey_flag_skips_rekey() {
-    // With --no-rekey, output mentions the slug and does NOT say "rekeyed".
-    // The pull stage is best-effort and may print "pulled" or "skipped pull"
-    // depending on whether the test's local store has a real origin remote.
-    let (home, store) = setup();
-    let s = store_flag(&store);
-    create_remote_store(&home, "acme/vault");
+fn sync_defaults_to_skipping_rekey() {
+    let home = TempDir::new().unwrap();
+    let config = home.path().join("config.yaml");
+    let _bare = setup_synced_store(&home, "acme", "vault");
+    let checkout = create_remote_store(&home, "acme/vault");
+    let envelope = checkout.join(".himitsu/secrets/prod/SECRET.yaml");
+
+    let set = himitsu()
+        .env("HIMITSU_CONFIG", &config)
+        .args([
+            "--remote",
+            "acme/vault",
+            "set",
+            "prod/SECRET",
+            "value",
+            "--no-push",
+        ])
+        .output()
+        .unwrap();
+    assert!(set.status.success(), "failed to seed secret");
+
+    // Leave the existing envelope one recipient behind the store.
     himitsu()
-        .env("HIMITSU_CONFIG", home.path().join("config.yaml"))
-        .args(["--store", &s, "sync", "acme/vault", "--no-rekey"])
+        .env("HIMITSU_CONFIG", &config)
+        .args([
+            "--remote",
+            "acme/vault",
+            "recipient",
+            "add",
+            "teammate",
+            "--age-key",
+            "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p",
+        ])
+        .assert()
+        .success();
+    let before = std::fs::read(&envelope).unwrap();
+
+    himitsu()
+        .env("HIMITSU_CONFIG", &config)
+        .arg("sync")
         .assert()
         .success()
-        .stdout(predicate::str::contains("acme/vault"))
-        .stdout(predicate::str::contains("rekeyed").not());
+        .stdout("acme/vault: pulled\n")
+        .stderr(predicate::str::contains("pull failed").not());
+    assert!(
+        std::fs::read(&envelope).unwrap() == before,
+        "plain sync rewrote the envelope"
+    );
+
+    himitsu()
+        .env("HIMITSU_CONFIG", &config)
+        .args(["sync", "--rekey"])
+        .assert()
+        .success()
+        .stdout("acme/vault: pulled, 1 secret(s) rekeyed\n")
+        .stderr(predicate::str::contains("pull failed").not());
+    assert!(
+        std::fs::read(&envelope).unwrap() != before,
+        "sync --rekey left the drifted envelope unchanged"
+    );
 }
 
 #[test]
@@ -2913,9 +2993,8 @@ fn git_config_identity(dir: &std::path::Path) {
     }
 }
 
-/// Create a bare repo + clone pair that are in sync.
-/// Returns `(bare_dir, stores_dir_path)` — the stores_dir is created at
-/// `state/stores/<org>/<repo>` inside the given `home`.
+/// Create a local bare origin and a synced checkout at `state/stores/<org>/<repo>` under `home`.
+/// Keep the returned directory alive while using the checkout.
 fn setup_synced_store(home: &tempfile::TempDir, org: &str, repo: &str) -> tempfile::TempDir {
     let bare = tempfile::TempDir::new().unwrap();
     std::process::Command::new("git")

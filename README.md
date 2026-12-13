@@ -590,13 +590,15 @@ The migration folds legacy secret `environment` fields into tags, rewrites
 legacy `envs:` and `outputs:` config blocks to `codegen:`, removes the old env-cache file,
 and writes a config backup before changing project YAML.
 
-### `himitsu sync [store]`
+### `himitsu sync [store] [--rekey]`
 
-Pull from the git remote and optionally rekey drifted secrets.
+Pull from the git remote. Rekeying is explicit because it rewrites ciphertext
+when a secret's stored recipients differ from the current recipient set.
 
 ```bash
-himitsu sync          # all stores
-himitsu sync org/repo # one store
+himitsu sync          # pull all stores; does not rewrite ciphertext
+himitsu sync org/repo # pull one store; does not rewrite ciphertext
+himitsu sync --rekey  # pull, then re-encrypt only secrets with recipient drift
 ```
 
 See [Sync & Store Health](#sync--store-health) for the auto-commit / auto-push
@@ -892,6 +894,9 @@ clean for you.
   configured, himitsu also runs `git push`. Pass `--no-push` on `set`,
   `write`, or `import` to skip the push (handy for batch loads); the next
   mutation without `--no-push` will flush everything.
+- **Explicit rekey.** `himitsu sync` pulls only. Pass `--rekey` after a
+  recipient or policy change; it rewrites only secrets with recipient drift.
+  `himitsu rekey --force` intentionally rewrites every matched secret.
 - **Auto-pull (opt-in).** Set `auto_pull: true` (or `HIMITSU_AUTO_PULL=1`)
   to fetch and fast-forward before every store-touching command. Failures
   surface as a stderr warning rather than aborting the command.
