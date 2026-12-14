@@ -8,7 +8,9 @@
 //! 2. **Value** — multi-line buffer. `Enter` inserts a newline.
 //! 3. **Description** — human-readable note.
 //! 4. **Tags** — comma-separated labels (`pci,stripe`). Each tag must match
-//!    the grammar `[A-Za-z0-9_.-]+`, 1-64 chars.
+//!    the grammar `[A-Za-z0-9_.-]+`, 1-64 chars. Compact mode lists the
+//!    active store's tags by how many secrets carry them, filtered by the
+//!    tag being typed.
 //! 5. **URL** — associated website or API.
 //! 6. **More options** — toggle row; Enter/Space expands or collapses the
 //!    advanced fields below. When collapsed, Tab skips straight to Submit.
@@ -27,6 +29,8 @@
 //! On success the outer app router refreshes search; on failure the view
 //! surfaces the error in its status line and stays open so the user can
 //! correct the input.
+
+use std::borrow::Cow;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -205,6 +209,10 @@ pub struct NewSecretView {
     expires_at: String,
     status: Option<String>,
     path_corpus: Vec<String>,
+    /// Active-store tags with the number of secrets carrying each, ranked
+    /// by descending count then name. Snapshot taken from search's cache
+    /// when the form opens; empty when none was handed over.
+    tag_counts: Vec<(String, usize)>,
     /// `true` when the advanced fields (totp, env_key, expires_at) are
     /// visible in the form. `false` collapses them behind the MoreOptions
     /// toggle row.
@@ -234,10 +242,18 @@ impl NewSecretView {
             expires_at: String::new(),
             status: None,
             path_corpus,
+            tag_counts: Vec::new(),
             more_options_open: false,
             confirm_exit: None,
             ctx: ctx.clone(),
         }
+    }
+
+    /// Hand over ranked active-store tag counts (see
+    /// [`crate::tui::views::search::SearchView::active_tag_counts`]).
+    pub(crate) fn with_tag_counts(mut self, counts: Vec<(String, usize)>) -> Self {
+        self.tag_counts = counts;
+        self
     }
 
     #[cfg(test)]
@@ -739,8 +755,8 @@ impl NewSecretView {
             .iter()
             .copied()
             .filter(|step| self.more_options_open || !step.is_advanced());
-        let required =
-            HEADER_HEIGHT + FORM_FIELD_HEIGHT * steps.clone().count() as u16 + FOOTER_HEIGHT;
+        let total = steps.clone().count();
+        let required = HEADER_HEIGHT + FORM_FIELD_HEIGHT * total as u16 + FOOTER_HEIGHT;
         // The expanded form needs more rows than the standard canvas cap.
         // Keep the shared margins and width, raising only this view's cap.
         let area = centered_bounded_rect(
@@ -787,8 +803,28 @@ impl NewSecretView {
                 self.draw_step(frame, field, step);
                 y += height;
             }
-        } else {
+        } else if self.step == Step::Value {
             self.draw_step(frame, fields, self.step);
+        } else {
+            // A single-line editor never needs more than one bordered
+            // field; its smaller fallbacks win first. Spare rows below
+            // carry read-only context instead of an empty stretched box.
+            let editor = fields.height.min(FORM_FIELD_HEIGHT);
+            let field = Rect {
+                height: editor,
+                ..fields
+            };
+            let context = Rect {
+                y: fields.y + editor,
+                height: fields.height - editor,
+                ..fields
+            };
+            self.draw_step(frame, field, self.step);
+            let position = steps
+                .clone()
+                .position(|s| s == self.step)
+                .map_or(0, |i| i + 1);
+            self.draw_compact_context(frame, context, position, total);
         }
         if !footer.is_empty() {
             self.draw_footer(frame, footer);
@@ -944,6 +980,197 @@ impl NewSecretView {
             .map(|candidate| candidate[self.path.len()..].to_string())
     }
 
+    /// Read-only rows under a compact single-line field: existing path or
+    /// tag matches, or format guidance, then step progress. Progress needs
+    /// one spare row; the block above it appears only once its minimum
+    /// fits. Tags fall back to their guidance when a match list can't fit.
+    /// Nothing here echoes a draft buffer.
+    fn draw_compact_context(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        position: usize,
+        total: usize,
+    ) {
+        let Some(rows) = area.height.checked_sub(1) else {
+            return;
+        };
+        // Align with the field's text, just inside its left border.
+        let area = if area.width > 2 {
+            Rect {
+                x: area.x + 1,
+                width: area.width - 1,
+                ..area
+            }
+        } else {
+            area
+        };
+        // Keep a blank row before progress once there is room for it.
+        let gap = u16::from(rows >= 3);
+        let budget = usize::from(rows - gap);
+        let muted = Style::default().fg(theme::muted());
+        let lines: Vec<Line<'_>> = match self.step {
+            Step::Path => self.path_match_lines(budget),
+            Step::Tags if budget >= 2 => self.tag_match_lines(budget),
+            step => Self::guidance_for_step(step)
+                .iter()
+                .take(budget)
+                .map(|text| Line::styled(*text, muted))
+                .collect(),
+        };
+        let used = if lines.is_empty() {
+            0
+        } else {
+            lines.len() as u16 + gap
+        };
+        if !lines.is_empty() {
+            let height = lines.len() as u16;
+            frame.render_widget(Paragraph::new(lines), Rect { height, ..area });
+        }
+        let progress = Rect {
+            y: area.y + used,
+            height: 1,
+            ..area
+        };
+        Self::draw_step_tracker(frame, progress, position, total);
+    }
+
+    /// Left-aligned `●─●─◆─◇` tracker for 1-based `position` of `total`.
+    /// Connectors drop when the row is under `2 * total - 1` cells; under
+    /// `total` cells it shows a window of markers around the current step,
+    /// clamped at the ends. One cell shows only `◆`; zero shows nothing.
+    fn draw_step_tracker(frame: &mut Frame<'_>, row: Rect, position: usize, total: usize) {
+        let width = usize::from(row.width);
+        if width == 0 || total == 0 {
+            return;
+        }
+        let current = position.clamp(1, total) - 1;
+        let connectors = width >= 2 * total - 1;
+        let shown = total.min(width);
+        let start = current.saturating_sub(shown / 2).min(total - shown);
+        let done = Style::default().fg(theme::border_label());
+        let here = Style::default()
+            .fg(theme::accent())
+            .add_modifier(Modifier::BOLD);
+        let ahead = Style::default().fg(theme::muted());
+        let buf = frame.buffer_mut();
+        let mut x = row.x;
+        for step in start..start + shown {
+            if connectors && step > start {
+                buf.set_string(x, row.y, "─", ahead);
+                x += 1;
+            }
+            let (glyph, style) = match step.cmp(&current) {
+                std::cmp::Ordering::Less => ("●", done),
+                std::cmp::Ordering::Equal => ("◆", here),
+                std::cmp::Ordering::Greater => ("◇", ahead),
+            };
+            buf.set_string(x, row.y, glyph, style);
+            x += 1;
+        }
+    }
+
+    /// Heading plus the first active-store paths containing the trimmed
+    /// draft path, case-insensitively, in the corpus's sorted order.
+    /// Lines borrow the corpus; filtering stops at the visible rows.
+    /// Empty when the heading and one row don't fit.
+    fn path_match_lines(&self, budget: usize) -> Vec<Line<'_>> {
+        if budget < 2 {
+            return Vec::new();
+        }
+        let needle = fold_needle(self.path.trim());
+        let mut lines = Vec::with_capacity(budget);
+        lines.push(Line::styled(
+            "Existing paths",
+            Style::default().fg(theme::border_label()),
+        ));
+        lines.extend(
+            self.path_corpus
+                .iter()
+                .filter(|path| contains_ignore_case(path, &needle))
+                .take(budget - 1)
+                .map(|path| Line::from(path.as_str())),
+        );
+        if lines.len() == 1 {
+            lines.push(Line::styled(
+                "No matching paths",
+                Style::default().fg(theme::muted()),
+            ));
+        }
+        lines
+    }
+
+    /// Heading plus the ranked tags containing the tag being typed (text
+    /// after the last comma, trimmed), case-insensitively, each prefixed
+    /// by its secret count. Tags already completed earlier in the draft
+    /// are left out by exact match. Lines borrow the snapshot; filtering
+    /// stops at the visible rows. Callers guarantee `budget >= 2`.
+    fn tag_match_lines(&self, budget: usize) -> Vec<Line<'_>> {
+        let (completed, query) = self
+            .tags
+            .rsplit_once(',')
+            .unwrap_or(("", self.tags.as_str()));
+        let needle = fold_needle(query.trim());
+        let muted = Style::default().fg(theme::muted());
+        let mut lines = Vec::with_capacity(budget);
+        lines.push(Line::styled(
+            "Existing tags",
+            Style::default().fg(theme::border_label()),
+        ));
+        lines.extend(
+            self.tag_counts
+                .iter()
+                .filter(|(tag, _)| {
+                    contains_ignore_case(tag, &needle)
+                        && !completed.split(',').any(|done| done.trim() == tag)
+                })
+                .take(budget - 1)
+                .map(|(tag, count)| {
+                    Line::from(vec![
+                        Span::styled(format!("{count} "), muted),
+                        Span::raw(tag.as_str()),
+                    ])
+                }),
+        );
+        if lines.len() == 1 {
+            lines.push(Line::styled("No matching tags", muted));
+        }
+        lines
+    }
+
+    /// Static format notes for compact single-line steps, most useful
+    /// first so short terminals keep the leading lines. Each fits the
+    /// minimum canvas width.
+    fn guidance_for_step(step: Step) -> &'static [&'static str] {
+        match step {
+            Step::Description => &["Optional note shown in search.", "e.g. Stripe live API key"],
+            Step::Tags => &[
+                "Comma-separated, no spaces.",
+                "Letters, digits, _ . - (1-64 each)",
+                "e.g. pci,stripe",
+            ],
+            Step::Url => &[
+                "Optional website or API endpoint.",
+                "e.g. https://dashboard.stripe.com",
+            ],
+            Step::Totp => &[
+                "otpauth:// URI, or a base32 secret",
+                "of 16+ characters (A-Z, 2-7).",
+            ],
+            Step::EnvKey => &[
+                "Default environment variable name.",
+                "Letter or _ first, then letters,",
+                "digits or _. e.g. STRIPE_KEY",
+            ],
+            Step::ExpiresAt => &[
+                "never, or a duration: 30d, 6mo, 1y",
+                "or RFC 3339: 2027-01-01T00:00:00Z",
+                "Leave empty for no expiry.",
+            ],
+            Step::Path | Step::Value | Step::MoreOptions | Step::Submit => &[],
+        }
+    }
+
     fn border_style(focused: bool) -> Style {
         if focused {
             Style::default().fg(theme::accent())
@@ -1063,6 +1290,33 @@ impl NewSecretView {
     }
 }
 
+/// Lowercase a match query for [`contains_ignore_case`], borrowing it
+/// when it is already lowercase ASCII.
+fn fold_needle(query: &str) -> Cow<'_, str> {
+    if query.is_ascii() && !query.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(query)
+    } else {
+        Cow::Owned(query.to_lowercase())
+    }
+}
+
+/// Literal substring test ignoring case. `needle` must already be
+/// lowercase. ASCII pairs compare byte windows in place; anything else
+/// falls back to Unicode lowercasing of the haystack.
+fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+    } else {
+        haystack.to_lowercase().contains(needle)
+    }
+}
+
 /// Parse the raw "comma-separated tags" buffer into a validated list.
 ///
 /// Splits on `,`, trims whitespace around each piece, drops empties, and
@@ -1150,6 +1404,51 @@ mod tests {
         ];
         typ(&mut view, "fo");
         assert_eq!(view.path_completion_suffix(), Some("o/bar/baz".to_string()));
+    }
+
+    #[test]
+    fn path_matches_are_case_insensitive_literal_substrings() {
+        assert!(contains_ignore_case("prod/API_KEY", "api"));
+        assert!(contains_ignore_case("prod/API_KEY", ""));
+        assert!(!contains_ignore_case("prod/DATABASE_URL", "api"));
+        // Regex-like input is matched literally.
+        assert!(!contains_ignore_case("prod/API_KEY", "a.i"));
+        assert!(contains_ignore_case("prod/ÄPI_KEY", "äpi"));
+        assert!(contains_ignore_case(
+            "prod/KEY",
+            &"\u{212A}EY".to_lowercase()
+        ));
+    }
+
+    #[test]
+    fn path_match_lines_trim_query_and_report_no_matches() {
+        let mut view = NewSecretView::new(&empty_ctx());
+        view.path_corpus = vec![
+            "prod/API_KEY".to_string(),
+            "prod/DATABASE_URL".to_string(),
+            "staging/api_token".to_string(),
+        ];
+        let text = |view: &NewSecretView, budget| -> Vec<String> {
+            view.path_match_lines(budget)
+                .iter()
+                .map(|line| line.to_string())
+                .collect()
+        };
+        view.path = "  API ".to_string();
+        assert_eq!(
+            text(&view, 5),
+            ["Existing paths", "prod/API_KEY", "staging/api_token"]
+        );
+        // Bounded to the visible rows; nothing when one row is left.
+        assert_eq!(text(&view, 2), ["Existing paths", "prod/API_KEY"]);
+        assert!(text(&view, 1).is_empty());
+        view.path = String::new();
+        assert_eq!(
+            text(&view, 3),
+            ["Existing paths", "prod/API_KEY", "prod/DATABASE_URL"]
+        );
+        view.path = "zzz".to_string();
+        assert_eq!(text(&view, 4), ["Existing paths", "No matching paths"]);
     }
 
     #[test]

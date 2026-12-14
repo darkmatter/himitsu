@@ -7,6 +7,7 @@
 //! the dashboard (new secret, switch store) are hosted here behind Ctrl
 //! modifiers so the query field can keep eating ordinary letters.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -436,6 +437,36 @@ impl SearchView {
 
     pub(crate) fn active_context(&self) -> &Context {
         &self.ctx
+    }
+
+    /// Tags of the active checkout's cached secrets with how many secrets
+    /// carry each (a tag repeated within one secret counts once), sorted
+    /// by descending count then ascending exact name. Reads the unfiltered
+    /// cache, so the current scope, query and tag filters don't matter;
+    /// undecryptable secrets contribute nothing.
+    pub(crate) fn active_tag_counts(&self) -> Vec<(String, usize)> {
+        // Per tag: (secrets counted, index of the last secret counted).
+        let mut counts: HashMap<&str, (usize, usize)> = HashMap::new();
+        let active = self
+            .candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| candidate.store_path == self.ctx.store);
+        for (index, candidate) in active {
+            for tag in candidate.tags.iter().flatten() {
+                let (count, last) = counts.entry(tag.as_str()).or_insert((0, usize::MAX));
+                if *last != index {
+                    *count += 1;
+                    *last = index;
+                }
+            }
+        }
+        let mut ranked: Vec<(String, usize)> = counts
+            .into_iter()
+            .map(|(tag, (count, _))| (tag.to_owned(), count))
+            .collect();
+        ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked
     }
 
     pub(crate) fn active_health(&self) -> &StoreHealth {

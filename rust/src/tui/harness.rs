@@ -204,6 +204,18 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
+            Self::with_tags(&[], &[], &[])
+        }
+
+        fn tagged() -> Self {
+            Self::with_tags(
+                &["stripe", "pci", "staging", "pci"],
+                &["stripe", "Stripe", "postgres"],
+                &["beta-only", "pci"],
+            )
+        }
+
+        fn with_tags(api_tags: &[&str], db_tags: &[&str], beta_tags: &[&str]) -> Self {
             let tmp = TempDir::new().expect("tempdir");
             let data_dir = tmp.path().join("data");
             let state_dir = tmp.path().join("state");
@@ -237,17 +249,24 @@ mod tests {
 
             // Seed alpha with two real encrypted secrets.
             let recipients = hage::collect_recipients(&alpha, None).unwrap();
-            write_encrypted_secret(&alpha, "prod/API_KEY", b"alpha-api", &recipients);
+            write_encrypted_secret(&alpha, "prod/API_KEY", b"alpha-api", api_tags, &recipients);
             write_encrypted_secret(
                 &alpha,
                 "prod/DATABASE_URL",
                 b"postgres://alpha-db",
+                db_tags,
                 &recipients,
             );
 
             // Seed beta with a unique secret so we can detect a store switch.
             let beta_recipients = hage::collect_recipients(&beta, None).unwrap();
-            write_encrypted_secret(&beta, "prod/BETA_ONLY", b"beta-value", &beta_recipients);
+            write_encrypted_secret(
+                &beta,
+                "prod/BETA_ONLY",
+                b"beta-value",
+                beta_tags,
+                &beta_recipients,
+            );
 
             let ctx = Context {
                 data_dir,
@@ -273,6 +292,7 @@ mod tests {
         store_path: &std::path::Path,
         path: &str,
         data: &[u8],
+        tags: &[&str],
         recipients: &[::age::x25519::Recipient],
     ) {
         let sv = SecretValue {
@@ -284,7 +304,7 @@ mod tests {
             expires_at: None,
             description: String::new(),
             env_key: String::new(),
-            tags: Vec::new(),
+            tags: tags.iter().map(|&tag| tag.to_owned()).collect(),
         };
         let wire = secret_value::encode(&sv);
         let ct = hage::encrypt(&wire, recipients).unwrap();
@@ -665,6 +685,140 @@ mod tests {
         );
     }
 
+    #[track_caller]
+    fn assert_rail(screen: &str, expected: &str) {
+        let rail = screen.lines().find(|row| row.contains('◆'));
+        assert_eq!(rail.map(str::trim), Some(expected), "{screen}");
+        assert!(!screen.contains("Step "), "{screen}");
+    }
+
+    #[test]
+    fn new_secret_compact_filters_active_store_paths_as_you_type() {
+        let fx = Fixture::new();
+        let mut h = TuiHarness::with_size(&fx.ctx, 80, 24);
+        h.press_ctrl('n');
+        let screen = h.rendered();
+        assert_rail(&screen, "◆─◇─◇─◇─◇─◇─◇");
+        assert!(screen.contains("Existing paths"), "{screen}");
+        assert!(screen.contains("prod/API_KEY"), "{screen}");
+        assert!(screen.contains("prod/DATABASE_URL"), "{screen}");
+        assert!(!screen.contains("prod/BETA_ONLY"), "{screen}");
+
+        h.type_str("api");
+        let screen = h.rendered();
+        let mut editor = screen.lines().skip_while(|row| !row.contains("┌ path"));
+        assert!(editor.nth(1).unwrap().contains("api_"), "{screen}");
+        assert!(editor.next().unwrap().contains('└'), "{screen}");
+        assert!(screen.contains("prod/API_KEY"), "{screen}");
+        assert!(!screen.contains("prod/DATABASE_URL"), "{screen}");
+        assert!(!screen.contains("prod/BETA_ONLY"), "{screen}");
+
+        // A dot is literal, not a wildcard for the underscore in API_KEY.
+        h.press(KeyCode::Char('.'));
+        let screen = h.rendered();
+        assert!(screen.contains("No matching paths"), "{screen}");
+        assert!(!screen.contains("prod/API_KEY"), "{screen}");
+
+        h.press(KeyCode::Backspace);
+        let screen = h.rendered();
+        assert!(screen.contains("prod/API_KEY"), "{screen}");
+        assert!(!screen.contains("No matching paths"), "{screen}");
+        h.press(KeyCode::Char(' '));
+        assert!(h.contains("prod/API_KEY"), "{}", h.rendered());
+    }
+
+    fn open_new_secret_tags(h: &mut TuiHarness) {
+        h.press_ctrl('n');
+        h.type_str("prod/DRAFT");
+        h.press(KeyCode::Tab);
+        h.type_str("value");
+        h.press(KeyCode::Tab);
+        h.press(KeyCode::Tab);
+    }
+
+    #[track_caller]
+    fn assert_tag_rows(h: &TuiHarness, expected: &[&str]) {
+        const TAG_RAIL: &str = "●─●─●─◆─◇─◇─◇";
+        let screen = h.rendered();
+        assert_rail(&screen, TAG_RAIL);
+        let Some((rows, _)) = screen
+            .split_once("Existing tags")
+            .and_then(|(_, below)| below.split_once(TAG_RAIL))
+        else {
+            panic!("missing tag heading or progress:\n{screen}");
+        };
+        let actual: Vec<_> = rows.trim().lines().map(str::trim).collect();
+        assert_eq!(actual, expected, "{screen}");
+    }
+
+    #[test]
+    fn new_secret_compact_ranks_tags_from_the_whole_active_store() {
+        let fx = Fixture::tagged();
+        let mut h = TuiHarness::with_size(&fx.ctx, 80, 24);
+        h.type_str("DAT");
+        h.flush_search();
+        assert!(h.contains("DATABASE_URL") && !h.contains("API_KEY"));
+        open_new_secret_tags(&mut h);
+        assert_only_step(&h, "┌ tags");
+        // API_KEY still counts, but its repeated pci and beta's pci must not.
+        assert_tag_rows(
+            &h,
+            &["2 stripe", "1 Stripe", "1 pci", "1 postgres", "1 staging"],
+        );
+
+        let mut h = TuiHarness::with_size(&fx.ctx, 80, 24);
+        h.press_ctrl('x');
+        h.press_ctrl('s');
+        h.press(KeyCode::Down);
+        h.press(KeyCode::Enter);
+        open_new_secret_tags(&mut h);
+        assert_tag_rows(&h, &["1 beta-only", "1 pci"]);
+    }
+
+    #[test]
+    fn new_secret_compact_filters_tags_and_preserves_the_draft_across_steps() {
+        let fx = Fixture::tagged();
+        let mut h = TuiHarness::with_size(&fx.ctx, 80, 24);
+        open_new_secret_tags(&mut h);
+        h.type_str("stripe");
+        assert_tag_rows(&h, &["2 stripe", "1 Stripe"]);
+        h.type_str(",pci,");
+        assert_tag_rows(&h, &["1 Stripe", "1 postgres", "1 staging"]);
+        h.type_str("Ri");
+        assert_tag_rows(&h, &["1 Stripe"]);
+        // A literal dot must not match the 'p' in Stripe.
+        h.press(KeyCode::Char('.'));
+        assert_tag_rows(&h, &["No matching tags"]);
+        h.press(KeyCode::Backspace);
+        assert_tag_rows(&h, &["1 Stripe"]);
+
+        h.press(KeyCode::Tab);
+        assert_only_step(&h, "┌ url");
+        assert!(!h.contains("Existing tags"), "{}", h.rendered());
+        h.press_event(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert!(h.contains("stripe,pci,Ri_"), "{}", h.rendered());
+        assert_tag_rows(&h, &["1 Stripe"]);
+    }
+
+    #[test]
+    fn new_secret_tiny_and_full_forms_keep_tags_editable_without_suggestions() {
+        let fx = Fixture::tagged();
+        for (width, height) in [(80, 2), (120, 31)] {
+            let mut h = TuiHarness::with_size(&fx.ctx, width, height);
+            open_new_secret_tags(&mut h);
+            h.type_str("str");
+            let screen = h.rendered();
+            assert!(screen.contains("tags"), "{screen}");
+            assert!(screen.contains("str_"), "{screen}");
+            assert!(!screen.contains("Existing tags"), "{screen}");
+            assert!(!screen.contains("2 stripe"), "{screen}");
+            assert!(!screen.contains('◆'), "{screen}");
+            if height > 2 {
+                assert!(screen.contains("[ submit ]"), "{screen}");
+            }
+        }
+    }
+
     #[test]
     fn new_secret_compact_tab_and_shift_tab_retain_both_inputs() {
         let fx = Fixture::new();
@@ -680,6 +834,7 @@ mod tests {
             h.type_str("draft-value");
             assert_only_step(&h, "┌ value");
             let screen = h.rendered();
+            assert!(!screen.contains('◆'), "{screen}");
             assert!(
                 screen.contains("draft-value_") && !screen.contains("prod/DRAFT"),
                 "{screen}"
@@ -694,6 +849,14 @@ mod tests {
             );
             h.press(KeyCode::Tab);
             assert!(h.contains("draft-value_"), "{}", h.rendered());
+
+            h.press(KeyCode::Tab);
+            assert_only_step(&h, "┌ description");
+            let screen = h.rendered();
+            assert_rail(&screen, "●─●─◆─◇─◇─◇─◇");
+            assert!(!screen.contains("draft-value"), "{screen}");
+            assert!(!screen.contains("prod/DRAFT"), "{screen}");
+            assert!(!screen.contains("No matching paths"), "{screen}");
         }
     }
 
@@ -708,6 +871,8 @@ mod tests {
         let mut rows = screen.lines();
         assert!(rows.next().unwrap().contains("path"), "{screen}");
         assert!(rows.next().unwrap().contains("prod/TINY_"), "{screen}");
+        assert!(!screen.contains('◆'), "{screen}");
+        assert!(!screen.contains("Existing paths"), "{screen}");
 
         h.press(KeyCode::Tab);
         h.type_str("tiny-text");
@@ -718,6 +883,44 @@ mod tests {
         );
         h.press(KeyCode::BackTab);
         assert!(h.contains("prod/TINY_"), "{}", h.rendered());
+        assert!(!h.contains("tiny-text"), "{}", h.rendered());
+    }
+
+    #[test]
+    fn new_secret_compact_rail_fits_one_spare_row_as_the_terminal_narrows() {
+        let fx = Fixture::new();
+        let mut h = TuiHarness::with_size(&fx.ctx, 80, 6);
+        h.press_ctrl('n');
+
+        // Header, three editor rows, one progress row, then shortcuts.
+        let check = |h: &mut TuiHarness, width, expected| {
+            h.terminal.backend_mut().resize(width, 6);
+            h.run_tick();
+            let screen = h.rendered();
+            assert_eq!(
+                screen.lines().nth(4).unwrap().trim_end(),
+                expected,
+                "{screen}"
+            );
+        };
+        check(&mut h, 6, " ◆◇◇◇◇");
+        h.type_str("prod/DRAFT");
+        h.press(KeyCode::Tab);
+        h.type_str("value");
+        h.press(KeyCode::Tab);
+        h.press(KeyCode::Tab);
+
+        // The left inset costs one cell except on one- and two-cell screens.
+        check(&mut h, 14, " ●─●─●─◆─◇─◇─◇");
+        check(&mut h, 13, " ●●●◆◇◇◇");
+        check(&mut h, 8, " ●●●◆◇◇◇");
+        check(&mut h, 6, " ●●◆◇◇");
+        check(&mut h, 1, "◆");
+
+        for _ in 0..3 {
+            h.press(KeyCode::Tab);
+        }
+        check(&mut h, 6, " ●●●●◆");
     }
 
     const BASIC_INPUTS: [&str; 5] = [
@@ -750,6 +953,7 @@ mod tests {
             assert_only_step(&h, "more options");
             h.press(KeyCode::Char(' '));
             let screen = h.rendered();
+            assert!(!screen.contains('◆'), "{screen}");
             assert!(screen.contains("[ submit ]"), "{screen}");
             for text in BASIC_INPUTS {
                 assert!(
@@ -767,18 +971,28 @@ mod tests {
         let mut h = TuiHarness::with_size(&fx.ctx, 80, 12);
         fill_basic_fields(&mut h);
         assert_only_step(&h, "more options");
+        assert_rail(&h.rendered(), "●─●─●─●─●─◆─◇");
         h.press(KeyCode::Enter);
-        for label in ["┌ totp", "┌ env_key", "┌ expires_at", "[ submit ]"] {
+        assert_rail(&h.rendered(), "●─●─●─●─●─◆─◇─◇─◇─◇");
+        for (progress, label) in [
+            ("●─●─●─●─●─●─◆─◇─◇─◇", "┌ totp"),
+            ("●─●─●─●─●─●─●─◆─◇─◇", "┌ env_key"),
+            ("●─●─●─●─●─●─●─●─◆─◇", "┌ expires_at"),
+            ("●─●─●─●─●─●─●─●─●─◆", "[ submit ]"),
+        ] {
             h.press(KeyCode::Tab);
             assert_only_step(&h, label);
+            assert_rail(&h.rendered(), progress);
         }
         for label in ["┌ expires_at", "┌ env_key", "┌ totp", "more options"] {
             h.press(KeyCode::BackTab);
             assert_only_step(&h, label);
         }
         h.press(KeyCode::Enter);
+        assert_rail(&h.rendered(), "●─●─●─●─●─◆─◇");
         h.press(KeyCode::Tab);
         assert_only_step(&h, "[ submit ]");
+        assert_rail(&h.rendered(), "●─●─●─●─●─●─◆");
         h.press(KeyCode::BackTab);
         assert_only_step(&h, "more options");
     }

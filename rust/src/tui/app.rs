@@ -344,7 +344,14 @@ impl App {
                 });
             }
             SearchAction::NewSecret => {
-                self.open_from_search(|ctx| View::NewSecret(NewSecretView::new(ctx)));
+                // Snapshot tag counts before the form replaces search.
+                let tag_counts = match &self.view {
+                    View::Search(search) => search.active_tag_counts(),
+                    _ => Vec::new(),
+                };
+                self.open_from_search(|ctx| {
+                    View::NewSecret(NewSecretView::new(ctx).with_tag_counts(tag_counts))
+                });
                 // Seed the bottom-left hint with the tip for the initial
                 // focus (Path) so the user sees guidance immediately,
                 // before they press any keys.
