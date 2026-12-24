@@ -122,8 +122,42 @@ pub fn push(cwd: &Path) -> Result<String> {
     run(&["push"], cwd)
 }
 
-/// All that a store holds until it is first used: its creator's public key.
-const NEW_STORE_FILE: &str = ".himitsu/recipients/self.pub";
+/// How many commits `range` spans.
+pub fn count_commits(range: &str, cwd: &Path) -> Result<usize> {
+    let count = run(&["rev-list", "--count", range, "--"], cwd)?;
+    count
+        .trim()
+        .parse()
+        .map_err(|_| HimitsuError::Git(format!("unexpected commit count: {}", count.trim())))
+}
+
+/// The commit at the tip of the local branch `branch`, or `None` if it has none.
+pub fn branch_tip(branch: &str, cwd: &Path) -> Result<Option<String>> {
+    // Unlike `rev-parse`, this fails only when Git cannot look, not when there
+    // is nothing to find.
+    let name = format!("refs/heads/{branch}");
+    let tip = run(&["for-each-ref", "--format=%(objectname)", &name], cwd)?;
+    Ok(tip.lines().next().map(str::to_string))
+}
+
+/// Move the current branch, and the files, from the commit `from` to `to`.
+///
+/// Fails when the branch is no longer at `from`. `git reset` and
+/// `git checkout -B` move it from wherever it is, which drops a commit made
+/// after the caller looked.
+pub fn move_branch(from: &str, to: &str, cwd: &Path) -> Result<()> {
+    let switch_files = |from: &str, to: &str| run(&["read-tree", "-m", "-u", from, to], cwd);
+    // `read-tree` takes a file with a new timestamp for a changed one.
+    let _ = run(&["update-index", "-q", "--refresh"], cwd);
+    switch_files(from, to)?;
+    if run(&["update-ref", "HEAD", to, from], cwd).is_err() {
+        switch_files(to, "HEAD")?;
+        return Err(HimitsuError::Git(
+            "something else was committed to the store meanwhile; try again".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// Fetch origin and update the working tree to the remote default branch.
 ///
@@ -142,25 +176,57 @@ pub fn pull_or_checkout_origin(cwd: &Path) -> Result<()> {
 
     let branch = origin_default_branch(cwd)?;
     let upstream = format!("origin/{branch}");
-    let unpushed = run(&["rev-list", &format!("{upstream}..HEAD")], cwd).unwrap_or_default();
-    let unrelated = run(&["merge-base", &upstream, "HEAD"], cwd).is_err();
-    let files = run(&["ls-tree", "-r", "--name-only", "HEAD"], cwd).unwrap_or_default();
-    let is_new = unrelated && files.lines().all(|file| file == NEW_STORE_FILE);
-    if !unpushed.is_empty() && !is_new {
-        let advice = if unrelated {
-            "It was not created from origin, so the two cannot be combined. Move it elsewhere, \
-             run `himitsu remote add` again and set the secrets that origin lacks."
-        } else {
-            "Run `himitsu sync` to deliver them."
-        };
-        return Err(HimitsuError::NotPushed(format!(
-            "{} has commits that are not on {upstream}. {advice}",
-            cwd.display()
-        )));
+    let tip = branch_tip(&branch, cwd)?;
+    let current = run(&["branch", "--show-current"], cwd)?;
+    let current = current.trim();
+    let head = match current {
+        "" => Some(run(&["rev-parse", "HEAD"], cwd)?.trim().to_string()),
+        current => branch_tip(current, cwd)?,
+    };
+    // The branch that is checked out goes out of sight, and the default one moves.
+    for commit in head.iter().chain(&tip) {
+        ensure_nothing_unpushed(commit, &upstream, cwd)?;
     }
-    run(&["checkout", "-B", &branch, &upstream], cwd)?;
+
+    if let Some(tip) = tip {
+        if current != branch {
+            run(&["checkout", &branch, "--"], cwd)?;
+        }
+        move_branch(&tip, &upstream, cwd)?;
+        run(&["branch", "--set-upstream-to", &upstream], cwd)?;
+    } else {
+        run(&["checkout", "-b", &branch, &upstream], cwd)?;
+    }
     let _ = run(&["submodule", "update", "--init", "--recursive"], cwd);
     Ok(())
+}
+
+/// Fail if `commit` holds anything that `upstream` lacks, other than the start of
+/// a store that was created while its remote was out of reach.
+fn ensure_nothing_unpushed(commit: &str, upstream: &str, cwd: &Path) -> Result<()> {
+    let unpushed = count_commits(&format!("{upstream}..{commit}"), cwd)?;
+    if unpushed == 0 {
+        return Ok(());
+    }
+    let total = count_commits(commit, cwd)?;
+    // One commit with its creator's public key, until the store is used. The
+    // commit alone says nothing: himitsu also turns a folder that is not a git
+    // repo into one, with a first commit that holds all of its secrets.
+    let files = run(&["ls-tree", "-r", "--name-only", commit], cwd)?;
+    if total == 1 && files.lines().eq([".himitsu/recipients/self.pub"]) {
+        return Ok(());
+    }
+
+    let advice = if unpushed == total {
+        "It was not created from origin, so the two cannot be combined. Move it elsewhere, \
+         run `himitsu remote add` again and set the secrets that origin lacks."
+    } else {
+        "Run `himitsu sync` to deliver them."
+    };
+    Err(HimitsuError::NotPushed(format!(
+        "{} has commits that are not on {upstream}. {advice}",
+        cwd.display()
+    )))
 }
 
 fn origin_default_branch(cwd: &Path) -> Result<String> {
@@ -337,6 +403,78 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         init(tmp.path()).unwrap();
         assert!(list_submodules(tmp.path()).is_empty());
+    }
+
+    /// Commit `text` as `file` and return the commit.
+    fn commit_file(repo: &Path, file: &str, text: &str) -> String {
+        let path = repo.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+        commit(repo, file).unwrap();
+        run(&["rev-parse", "HEAD"], repo).unwrap().trim().into()
+    }
+
+    /// A new repo on `main` with one commit that adds `file`.
+    fn repo_with(dir: &Path, file: &str) -> String {
+        std::fs::create_dir_all(dir).unwrap();
+        run(&["init", "-b", "main"], dir).unwrap();
+        run(&["config", "user.email", "t@t"], dir).unwrap();
+        run(&["config", "user.name", "t"], dir).unwrap();
+        commit_file(dir, file, "first")
+    }
+
+    #[test]
+    fn move_branch_keeps_a_commit_made_meanwhile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let from = repo_with(tmp.path(), "a");
+        let to = commit_file(tmp.path(), "a", "second");
+        run(&["reset", "--hard", &from], tmp.path()).unwrap();
+        let meanwhile = commit_file(tmp.path(), "b", "third");
+
+        assert!(move_branch(&from, &to, tmp.path()).is_err());
+        assert_eq!(
+            branch_tip("main", tmp.path()).unwrap().as_ref(),
+            Some(&meanwhile)
+        );
+        assert_eq!(status(tmp.path()).unwrap(), "");
+
+        move_branch(&meanwhile, &to, tmp.path()).unwrap();
+        assert_eq!(branch_tip("main", tmp.path()).unwrap(), Some(to));
+        assert_eq!(status(tmp.path()).unwrap(), "");
+    }
+
+    #[test]
+    fn checking_out_origin_leaves_no_commit_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("origin");
+        let theirs = repo_with(&origin, "theirs");
+        let connect = |repo: &Path| {
+            add_remote(repo, "origin", origin.to_str().unwrap()).unwrap();
+            pull_or_checkout_origin(repo)
+        };
+
+        // Only its creator's key: created before the remote could be reached.
+        let unused = tmp.path().join("unused");
+        repo_with(&unused, ".himitsu/recipients/self.pub");
+        connect(&unused).unwrap();
+        assert_eq!(branch_tip("main", &unused).unwrap(), Some(theirs));
+
+        // The same files, but only because a secret was deleted again.
+        let used = tmp.path().join("used");
+        repo_with(&used, ".himitsu/recipients/self.pub");
+        commit_file(&used, "secret", "x");
+        std::fs::remove_file(used.join("secret")).unwrap();
+        commit(&used, "delete").unwrap();
+        let tip = branch_tip("main", &used).unwrap();
+        assert!(connect(&used).is_err());
+        assert_eq!(branch_tip("main", &used).unwrap(), tip);
+
+        // Checked out elsewhere, with a commit on `main` that was never pushed.
+        let tip = Some(commit_file(&unused, "secret", "x"));
+        run(&["checkout", "-b", "side", "origin/main"], &unused).unwrap();
+        run(&["branch", "--unset-upstream"], &unused).unwrap();
+        assert!(pull_or_checkout_origin(&unused).is_err());
+        assert_eq!(branch_tip("main", &unused).unwrap(), tip);
     }
 
     #[test]
