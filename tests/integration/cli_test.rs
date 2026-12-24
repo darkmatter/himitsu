@@ -3219,6 +3219,25 @@ impl Machine {
         let key = std::fs::read_to_string(self.0.path().join("share/key.pub")).unwrap();
         key.trim().to_string()
     }
+
+    /// Give both machines of [`two_machines`] another recipients folder.
+    fn add_recipients_folder(&self, folder: &str) {
+        let himitsu = self.store().join(".himitsu");
+        std::fs::create_dir(himitsu.join(folder)).unwrap();
+        for name in ["self.pub", "other.pub"] {
+            let from = himitsu.join("recipients").join(name);
+            std::fs::copy(from, himitsu.join(folder).join(name)).unwrap();
+        }
+    }
+
+    /// Make the store use `folder` instead of the default one.
+    fn use_recipients_folder(&self, folder: &str) {
+        std::fs::write(
+            self.store().join(".himitsu/config.yaml"),
+            format!("recipients_path: .himitsu/{folder}\n"),
+        )
+        .unwrap();
+    }
 }
 
 /// Two machines sharing one remote: both recipients, both up to date, with
@@ -3235,6 +3254,18 @@ fn two_machines() -> (TempDir, Machine, Machine) {
     other.run(&["sync"]).success();
     other.assert_reads("prod/API_KEY", "old");
     (bare, mac, other)
+}
+
+/// A project on `acme/vault` that lists its recipients in a folder of its own.
+fn project_with_recipients(folder: &str) -> TempDir {
+    let project = TempDir::new().unwrap();
+    git_in(project.path(), &["init"]);
+    std::fs::write(
+        project.path().join("himitsu.yaml"),
+        format!("default_store: acme/vault\nrecipients_path: .himitsu/{folder}\n"),
+    )
+    .unwrap();
+    project
 }
 
 fn git_in(dir: &Path, args: &[&str]) -> std::process::Output {
@@ -3337,17 +3368,8 @@ fn sync_encrypts_for_the_recipients_folder_it_pulled() {
 
     // The team moves to a new folder without the retired key. The old folder
     // stays behind and still lists it.
-    let himitsu = other.store().join(".himitsu");
-    std::fs::create_dir(himitsu.join("team")).unwrap();
-    for name in ["self.pub", "other.pub"] {
-        let from = himitsu.join("recipients").join(name);
-        std::fs::copy(from, himitsu.join("team").join(name)).unwrap();
-    }
-    std::fs::write(
-        himitsu.join("config.yaml"),
-        "recipients_path: .himitsu/team\n",
-    )
-    .unwrap();
+    other.add_recipients_folder("team");
+    other.use_recipients_folder("team");
     other.run(&["rekey", "--force"]).success();
 
     mac.run(&["set", "prod/API_KEY", "new"]).success();
@@ -3359,27 +3381,71 @@ fn sync_encrypts_for_the_recipients_folder_it_pulled() {
 }
 
 #[test]
+fn sync_goes_back_to_the_project_recipients_when_a_store_drops_its_own() {
+    let (bare, mac, other) = two_machines();
+    let retired = Machine::new(&bare);
+    // The default folder has a key that neither the store nor the project uses.
+    other.add_recipients_folder("ops");
+    other.add_recipients_folder("team");
+    let default = other.store().join(".himitsu/recipients/retired.pub");
+    std::fs::write(default, retired.public_key()).unwrap();
+    other.use_recipients_folder("ops");
+    other.run(&["sync"]).success();
+    mac.run(&["sync"]).success();
+
+    std::fs::remove_file(other.store().join(".himitsu/config.yaml")).unwrap();
+    other.run(&["sync"]).success();
+    mac.run(&["set", "prod/API_KEY", "new"]).success();
+
+    let project = project_with_recipients("team");
+    let project = format!("--project={}", project.path().display());
+    mac.run(&[&project, "sync", "--rekey"]).success();
+
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "new");
+    retired.run(&["sync"]).success();
+    retired.run(&["read", "prod/API_KEY"]).failure();
+}
+
+#[test]
+fn sync_does_not_open_a_project_secret_to_the_whole_store() {
+    let (bare, mac, other) = two_machines();
+    let outsider = Machine::new(&bare);
+    // The store lists a key that the project leaves out.
+    other.add_recipients_folder("team");
+    let key = outsider.public_key();
+    other
+        .run(&["recipient", "add", "outsider", "--age-key", &key])
+        .success();
+    mac.run(&["sync"]).success();
+
+    let project = project_with_recipients("team");
+    let project = format!("--project={}", project.path().display());
+    other.run(&["set", "prod/OTHER", "x"]).success();
+    mac.run(&[&project, "set", "prod/API_KEY", "new"]).success();
+    // Without `--project`, sync does not know who the project lists.
+    mac.run(&["sync"]).success();
+
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "new");
+    outsider.run(&["sync"]).success();
+    outsider.run(&["read", "prod/API_KEY"]).failure();
+}
+
+#[test]
 fn rekey_shuts_out_a_recipient_removed_from_a_custom_folder() {
     let (bare, mac, _other) = two_machines();
     let retired = Machine::new(&bare);
     // The store uses a folder of its own. The default one never had this key.
-    let himitsu = mac.store().join(".himitsu");
-    std::fs::create_dir(himitsu.join("team")).unwrap();
-    for name in ["self.pub", "other.pub"] {
-        let from = himitsu.join("recipients").join(name);
-        std::fs::copy(from, himitsu.join("team").join(name)).unwrap();
-    }
-    std::fs::write(
-        himitsu.join("config.yaml"),
-        "recipients_path: .himitsu/team\n",
-    )
-    .unwrap();
-    std::fs::write(himitsu.join("team/retired.pub"), retired.public_key()).unwrap();
+    mac.add_recipients_folder("team");
+    mac.use_recipients_folder("team");
+    let listed = mac.store().join(".himitsu/team/retired.pub");
+    std::fs::write(&listed, retired.public_key()).unwrap();
     mac.run(&["rekey", "--force"]).success();
     retired.run(&["sync"]).success();
     retired.assert_reads("prod/API_KEY", "old");
 
-    std::fs::remove_file(himitsu.join("team/retired.pub")).unwrap();
+    std::fs::remove_file(listed).unwrap();
     mac.run(&["rekey"]).success();
     retired.run(&["sync"]).success();
     retired.run(&["read", "prod/API_KEY"]).failure();
@@ -3501,6 +3567,52 @@ fn sync_delivers_to_origin_whatever_plain_git_push_is_set_to() {
     mac.run(&["sync"]).success();
     other.run(&["sync"]).success();
     other.assert_reads("prod/API_KEY", "new");
+}
+
+#[test]
+fn sync_pulls_the_fix_for_a_broken_store_config() {
+    let (_bare, mac, other) = two_machines();
+    let config = other.store().join(".himitsu/config.yaml");
+    std::fs::write(&config, "recipients_path: [\n").unwrap();
+    other.run(&["set", "prod/OTHER", "x"]).success();
+    mac.run(&["sync"]).failure();
+
+    std::fs::remove_file(&config).unwrap();
+    other.run(&["set", "prod/OTHER", "y"]).success();
+    mac.run(&["sync"]).success();
+    mac.assert_reads("prod/OTHER", "y");
+}
+
+#[test]
+fn sync_of_one_store_leaves_the_others_alone() {
+    let (_bare, mac, other) = two_machines();
+    let second = TempDir::new().unwrap();
+    git_in(second.path(), &["init", "--bare", "-b", "main"]);
+    let url = second.path().to_string_lossy();
+    mac.run(&["init", "--name", "acme/second", "--url", &url])
+        .success();
+    for store in ["acme/vault", "acme/second"] {
+        let set = ["-r", store, "set", "prod/API_KEY", "new", "--no-push"];
+        mac.run(&set).success();
+    }
+
+    // This is how the GitHub Action names its `remote`.
+    mac.run(&["-r", "acme/vault", "sync"])
+        .success()
+        .stdout(predicate::str::contains("acme/second").not());
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "new");
+    let pushed = git_in(second.path(), &["log", "--all", "--format=%s"]);
+    let pushed = String::from_utf8(pushed.stdout).unwrap();
+    assert!(!pushed.contains("set prod/API_KEY"), "pushed: {pushed}");
+}
+
+#[test]
+fn sync_of_a_store_that_is_not_here_fails() {
+    let (_bare, mac, _other) = two_machines();
+    mac.run(&["sync", "acme/missing"])
+        .failure()
+        .stderr(predicate::str::contains("acme/missing"));
 }
 
 #[test]

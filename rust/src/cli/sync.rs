@@ -1,9 +1,10 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use ::age::x25519::{Identity, Recipient};
 use clap::{Args, ValueEnum};
 
-use super::{Context, rekey};
+use super::{Context, rekey, search};
 use crate::config;
 use crate::crypto::age;
 use crate::error::{HimitsuError, Result};
@@ -13,7 +14,8 @@ use crate::remote::store;
 /// Sync stores: pull from the git remote, then push local commits.
 #[derive(Debug, Args)]
 pub struct SyncArgs {
-    /// Store slug to sync (e.g. org/repo). If omitted, syncs all stores.
+    /// Store slug to sync (e.g. org/repo). If omitted, syncs the store that
+    /// `--remote` or `--project` selects, or else all of them.
     pub store: Option<String>,
     /// Which side to keep when a secret was changed both here and on the
     /// remote. Without it, such a store is left alone and sync fails.
@@ -38,46 +40,30 @@ pub enum Side {
 }
 
 pub fn run(args: SyncArgs, ctx: &Context) -> Result<()> {
-    // Identify stores to sync
-    let slugs: Vec<String> = if let Some(ref slug) = args.store {
-        config::validate_remote_slug(slug)?;
-        vec![slug.clone()]
+    let mut stores = chosen_stores(args.store.as_deref(), ctx)?;
+    if stores.is_empty() {
+        println!("no stores found; use `himitsu remote add <org/repo>` to add one");
+        return Ok(());
+    }
+    // Rekey only when explicitly requested: age encryption produces fresh
+    // ciphertext, so routine rekeying makes every secret conflict-prone.
+    let sync = if args.rekey {
+        sync_and_rekey
     } else {
-        let all = crate::remote::list_remotes()?;
-        if all.is_empty() {
-            println!("no stores found; use `himitsu remote add <org/repo>` to add one");
-            return Ok(());
-        }
-        all
+        sync_store
     };
 
     let mut failed = Vec::new();
-    for slug in &slugs {
-        let (org, repo) = config::validate_remote_slug(slug)?;
-        let store_path = config::store_checkout(org, repo);
-
-        if !store_path.exists() {
-            eprintln!("warning: store '{slug}' not found locally, skipping");
-            continue;
-        }
-
-        let mut store_ctx = Context {
-            recipients_path: None,
-            store: store_path,
-            ..ctx.clone()
-        };
-        // Rekey only when explicitly requested: age encryption produces fresh
-        // ciphertext, so routine rekeying makes every secret conflict-prone.
-        let synced = if args.rekey {
-            sync_and_rekey(&mut store_ctx, args.prefer)
-        } else {
-            sync_store(&mut store_ctx, args.prefer)
-        };
+    for ctx in &mut stores {
+        let store = search::store_label(&ctx.store, ctx);
+        let synced = ctx
+            .project_recipients_path()
+            .and_then(|path| sync(ctx, path.as_deref(), args.prefer));
         match synced {
-            Ok(summary) => println!("{slug}: {summary}"),
+            Ok(summary) => println!("{store}: {summary}"),
             Err(e) => {
-                eprintln!("warning: sync failed for '{slug}': {e}");
-                failed.push(slug.as_str());
+                eprintln!("warning: sync failed for '{store}': {e}");
+                failed.push(store);
             }
         }
     }
@@ -92,26 +78,56 @@ pub fn run(args: SyncArgs, ctx: &Context) -> Result<()> {
     }
 }
 
+/// The store called `slug`, or else the one a global flag selected, or else all.
+fn chosen_stores(slug: Option<&str>, ctx: &Context) -> Result<Vec<Context>> {
+    let slugs = match slug {
+        Some(slug) => vec![slug.to_string()],
+        None if !ctx.store.as_os_str().is_empty() => return Ok(vec![ctx.clone()]),
+        None => crate::remote::list_remotes()?,
+    };
+    let context = |slug: String| {
+        let (org, repo) = config::validate_remote_slug(&slug)?;
+        let store = config::store_checkout(org, repo);
+        if !store.exists() {
+            return Err(HimitsuError::StoreNotFound(slug));
+        }
+        // The selected project says nothing about other stores.
+        let project_root = ctx.project_root.clone().filter(|_| store == ctx.store);
+        Ok(Context {
+            store,
+            project_root,
+            ..ctx.clone()
+        })
+    };
+    slugs.into_iter().map(context).collect()
+}
+
 /// Bring `ctx.store` level with `origin/<current-branch>`: pull what the remote
 /// has, keep local edits, and push every commit the remote lacks.
 ///
+/// `project_path` is the recipients folder that the project sets. It applies
+/// while the store sets none, and a sync can bring in either.
+///
 /// Returns a one-line summary and prints nothing, so the TUI can call it too.
-pub fn sync_store(ctx: &mut Context, prefer: Option<Side>) -> Result<String> {
-    // A store's own setting comes first, so without one `ctx` has the project's.
-    let project_path = match recipients_path(&ctx.store, None)? {
-        None => ctx.recipients_path.clone(),
-        Some(_) => None,
-    };
-    let synced = pull_and_push(ctx, project_path.as_deref(), prefer);
+pub fn sync_store(
+    ctx: &mut Context,
+    project_path: Option<&str>,
+    prefer: Option<Side>,
+) -> Result<String> {
+    let synced = pull_and_push(ctx, project_path, prefer);
     // Whatever is encrypted next has to use the setting that was just pulled.
-    ctx.recipients_path = recipients_path(&ctx.store, project_path.as_deref())?;
+    ctx.recipients_path = recipients_path(&ctx.store, project_path)?;
     let _ = crate::completions_cache::refresh_store(&ctx.state_dir, &ctx.store);
     synced
 }
 
 /// [`sync_store`], then re-encrypt the secrets whose recipients have changed.
-pub fn sync_and_rekey(ctx: &mut Context, prefer: Option<Side>) -> Result<String> {
-    let summary = sync_store(ctx, prefer)?;
+pub fn sync_and_rekey(
+    ctx: &mut Context,
+    project_path: Option<&str>,
+    prefer: Option<Side>,
+) -> Result<String> {
+    let summary = sync_store(ctx, project_path, prefer)?;
     let rekeyed = rekey::rekey_store(ctx, None, false);
     // A rekey that stops half-way leaves whole files behind, so what it did is
     // delivered either way.
@@ -290,11 +306,12 @@ fn merge_paths(
     prefer: Option<Side>,
 ) -> Result<()> {
     let local = ctx.store.as_path();
-    let recipients = || {
-        let path = recipients_path(next, project_path)?;
-        age::collect_recipients(next, path.as_deref())
+    let recipients = |store: &Path| {
+        let path = recipients_path(store, project_path)?;
+        age::collect_recipients(store, path.as_deref())
     };
-    let theirs = recipients()?;
+    let mine = recipients(local)?;
+    let theirs = recipients(next)?;
     let mut conflicts = Vec::new();
 
     for path in changed.iter().filter(|path| secret_name(path).is_none()) {
@@ -309,12 +326,17 @@ fn merge_paths(
 
     // The recipients, and which folder lists them, are settled now. Secrets can
     // be encrypted to them.
-    let recipients = recipients()?;
+    let recipients = recipients(next)?;
     let recipients_moved = !recipients
         .iter()
         .map(ToString::to_string)
         .eq(theirs.iter().map(ToString::to_string));
-    let identities = ctx.load_identities()?;
+    // Older keys of this user are found through the recipients folder in use here.
+    let identities = Context {
+        recipients_path: recipients_path(local, project_path)?,
+        ..ctx.clone()
+    }
+    .load_identities()?;
     let value = |store: &Path, name: &str| match rekey::read_value(store, name, &identities) {
         Err(HimitsuError::SecretNotFound(_)) => Ok(None),
         value => value.map(Some),
@@ -353,13 +375,14 @@ fn merge_paths(
         // A local file is never copied. It can hold earlier values that were not
         // pushed either, and nothing in it proves who can decrypt them. Its value
         // is encrypted afresh instead, on top of the history the remote has.
-        let winner = match side {
-            Side::Local => local,
-            Side::Remote if recipients_moved => next,
+        let (winner, listed) = match side {
+            Side::Local => (local, &mine),
+            Side::Remote if recipients_moved => (next, &theirs),
             Side::Remote => continue,
         };
         if let Some(value) = value(winner, name)? {
-            rekey::write_value(next, name, value, &recipients)?;
+            let readers = readers(winner, name, listed, &recipients, &identities)?;
+            rekey::write_value(next, name, value, &readers)?;
         } else {
             // In whichever format it is, or both.
             while files(next, name)? != (None, None) {
@@ -373,6 +396,38 @@ fn merge_paths(
     } else {
         Err(HimitsuError::SyncConflict(conflicts))
     }
+}
+
+/// Who can read the secret `name` of `store` once it is encrypted again.
+///
+/// If it was encrypted for exactly what `store` had `listed`, that is what is
+/// listed now: `recipients`. Otherwise it was written before the list changed, or
+/// with `--project` for a list that this sync does not know. Then nobody who
+/// could not read it before gets to.
+fn readers(
+    store: &Path,
+    name: &str,
+    listed: &[Recipient],
+    recipients: &[Recipient],
+    identities: &[Identity],
+) -> Result<Vec<Recipient>> {
+    let recorded = store::read_secret_meta(store, name)?.recipients;
+    // Files in an old format do not say who can read them.
+    if recorded.is_empty() || rekey::is_current(store, name, listed)? {
+        return Ok(recipients.to_vec());
+    }
+    let mut readers = recipients.to_vec();
+    readers.retain(|recipient| recorded.contains(&recipient.to_string()));
+    let mut own = identities
+        .iter()
+        .map(|identity| identity.to_public().to_string());
+    if own.any(|key| readers.iter().any(|reader| reader.to_string() == key)) {
+        return Ok(readers);
+    }
+    Err(HimitsuError::Recipient(format!(
+        "{name} is encrypted for other recipients than this store lists. If a project \
+         lists them, run `himitsu --project sync` there"
+    )))
 }
 
 /// Three-way choice: the side that changed since `base`, or `None` when both

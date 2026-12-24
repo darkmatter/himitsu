@@ -103,6 +103,16 @@ impl Context {
         let _ = self.project_config_cell.set(loaded.clone());
         Ok(loaded)
     }
+
+    /// The recipients folder that a project selected with `--project` sets. It
+    /// applies while the store sets none of its own.
+    pub fn project_recipients_path(&self) -> Result<Option<String>> {
+        if self.project_root.is_none() {
+            return Ok(None);
+        }
+        let config = self.project_config()?;
+        Ok(config.and_then(|(config, _)| config.recipients_path))
+    }
 }
 
 // ── Path resolution ──────────────────────────────────────────────

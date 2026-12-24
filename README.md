@@ -606,7 +606,12 @@ himitsu sync                # sync all stores; does not rekey
 himitsu sync org/repo       # sync one store; does not rekey
 himitsu sync --rekey        # also re-encrypt secrets with recipient drift
 himitsu sync --prefer local # settle a conflict by keeping your value (or `remote`)
+himitsu --project sync      # sync the project's store, for the project's recipients
 ```
+
+`--project`, `--remote` and `--store` limit sync to the store they select. Use
+`--project` when the project sets a `recipients_path` of its own: a plain sync
+does not read project configs.
 
 When both sides have new commits, your edits are re-applied on top of the
 remote's and encrypted for its current recipients, so an edit made before

@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `himitsu sync` no longer rekeys by default. `--rekey` rewrites only recipient-drifted secrets, and `himitsu rekey --force` rewrites every matched secret
 - Made `himitsu sync` skip commit and push for a store whose pull fails, continuing with remaining stores instead
 - `himitsu sync` pushes every local commit the remote lacks, always to `origin`, and exits non-zero when a store could not be synced or the rekey it was asked for failed
+- `himitsu sync` with `--remote`, `--project` or `--store` syncs only the store they select, as does the GitHub Action with its `remote` input. A store named on the command line that is not checked out is an error
 
 ### Deprecated
 - Proto fields `SecretEntry.environment`, `SecretEnvelope.environment`, `StoreManifest.environments`: marked `[deprecated = true]`. Writing these fields is disabled. A follow-up release will replace them with `reserved`. Rollback to a pre-migration binary is NOT supported once secrets have been re-encrypted by the new binary.

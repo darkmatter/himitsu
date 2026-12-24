@@ -723,6 +723,43 @@ mod tests {
         assert_eq!(value.data, b"edited");
     }
 
+    #[test]
+    fn sync_command_goes_back_to_the_project_recipients_when_the_store_drops_its_own() {
+        let mut fx = Fixture::new();
+        let project = fx._tmp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(
+            project.join("himitsu.yaml"),
+            "default_store: acme/alpha\nrecipients_path: team\n",
+        )
+        .unwrap();
+        fx.ctx.project_root = Some(project);
+        // The default folder has a key that neither the store nor the project uses.
+        let default = fx.alpha_path.join(".himitsu/recipients");
+        for folder in ["ops", "team"] {
+            std::fs::create_dir(fx.alpha_path.join(folder)).unwrap();
+            let to = fx.alpha_path.join(folder).join("me.pub");
+            std::fs::copy(default.join("me.pub"), to).unwrap();
+        }
+        let outsider = Identity::generate().to_public().to_string();
+        std::fs::write(default.join("outsider.pub"), &outsider).unwrap();
+        let config = ".himitsu/config.yaml";
+        std::fs::write(fx.alpha_path.join(config), "recipients_path: ops\n").unwrap();
+        fx.ctx.recipients_path = Some("ops".into());
+
+        let other = share_alpha(&fx);
+        git(&["rm", config], &other);
+        git(&["commit", "-m", "drop the store's own folder"], &other);
+        git(&["push"], &other);
+
+        let mut h = TuiHarness::new(&fx.ctx);
+        run_sync_command(&mut h);
+        assert!(h.contains("pulled"), "{}", h.rendered());
+        let meta = store::read_secret_meta(&fx.alpha_path, "prod/API_KEY").unwrap();
+        assert_eq!(meta.recipients.len(), 1);
+        assert!(!meta.recipients.contains(&outsider));
+    }
+
     // ── Flow 4: configurable keybindings (hm-3cm) ──────────────────────
 
     /// The default keymap must preserve the historical behaviour: Ctrl+N
