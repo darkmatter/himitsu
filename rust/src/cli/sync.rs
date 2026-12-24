@@ -158,6 +158,15 @@ fn deliver(ctx: &Context) -> Result<()> {
 
 fn pull_and_push(ctx: &Context, prefer: Option<Side>) -> Result<String> {
     let cwd = &ctx.store;
+    // `--store` takes any folder. This one could be in a repo with somebody's code,
+    // or be one, and Git would commit and push that. A store is empty at first, but
+    // then it is where himitsu keeps them.
+    let is_store = cwd.join(".himitsu").exists() || cwd.starts_with(ctx.stores_dir());
+    if !is_store || !cwd.join(".git").exists() {
+        return Err(HimitsuError::Git(
+            "this is not a checkout of a store".into(),
+        ));
+    }
     let branch = current_branch(cwd)?;
     let upstream = format!("origin/{branch}");
 

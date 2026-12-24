@@ -3802,6 +3802,25 @@ fn sync_takes_commits_only_from_origin() {
 }
 
 #[test]
+fn sync_leaves_repos_that_are_not_stores_alone() {
+    let (_bare, mac, _other) = two_machines();
+    let code = TempDir::new().unwrap();
+    let folder = code.path().join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    git_in(code.path(), &["init"]);
+    std::fs::write(code.path().join("draft"), "x").unwrap();
+    git_in(code.path(), &["add", "draft"]);
+
+    for path in [code.path(), &folder] {
+        mac.run(&["--store", &path.to_string_lossy(), "sync"])
+            .failure()
+            .stderr(predicate::str::contains("not a checkout of a store"));
+        let staged = git_in(code.path(), &["diff", "--cached", "--name-only"]);
+        assert_eq!(staged.stdout, b"draft\n");
+    }
+}
+
+#[test]
 fn sync_does_not_bring_back_commits_that_origin_dropped() {
     let (bare, mac, other) = two_machines();
     mac.run(&["set", "prod/GONE", "x"]).success();
