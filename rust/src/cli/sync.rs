@@ -219,7 +219,7 @@ fn pull_and_push(ctx: &Context, prefer: Option<Side>) -> Result<String> {
     }
     deliver(ctx)?;
     Ok(format!(
-        "pulled, re-applied and pushed {ahead} local commit(s)"
+        "pulled, re-applied {ahead} local commit(s) as one and pushed it"
     ))
 }
 
