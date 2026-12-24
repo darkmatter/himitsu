@@ -64,6 +64,10 @@ pub enum HimitsuError {
     #[error("git error: {0}")]
     Git(String),
 
+    /// Commits that exist only in the local checkout.
+    #[error("committed locally but not pushed: {0}")]
+    NotPushed(String),
+
     // ── Output generation & external tooling ────────────────────────────
     #[error("generate error: {0}")]
     GenerateError(String),
