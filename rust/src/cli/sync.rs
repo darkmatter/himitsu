@@ -17,7 +17,9 @@ use crate::remote::store;
 pub struct SyncArgs {
     /// Store slug to sync (e.g. org/repo). If omitted, syncs the store that
     /// `--remote` or `--project` selects, or else all of them.
-    pub store: Option<String>,
+    // Not called `store`: clap would take it for the global `--store`.
+    #[arg(value_name = "STORE")]
+    pub slug: Option<String>,
     /// Which side to keep when a secret was changed both here and on the
     /// remote. Without it, such a store is left alone and sync fails.
     #[arg(long, value_enum, value_name = "SIDE")]
@@ -41,7 +43,7 @@ pub enum Side {
 }
 
 pub fn run(args: SyncArgs, ctx: &Context) -> Result<()> {
-    let stores = chosen_stores(args.store.as_deref(), ctx)?;
+    let stores = chosen_stores(args.slug.as_deref(), ctx)?;
     if stores.is_empty() {
         println!("no stores found; use `himitsu remote add <org/repo>` to add one");
         return Ok(());
@@ -78,9 +80,10 @@ pub fn run(args: SyncArgs, ctx: &Context) -> Result<()> {
 
 /// The store called `slug`, or else the one a global flag selected, or else all.
 fn chosen_stores(slug: Option<&str>, ctx: &Context) -> Result<Vec<Context>> {
+    let is_selected = !ctx.store.as_os_str().is_empty();
     let slugs = match slug {
         Some(slug) => vec![slug.to_string()],
-        None if !ctx.store.as_os_str().is_empty() => return Ok(vec![ctx.clone()]),
+        None if is_selected => return Ok(vec![ctx.clone()]),
         None => crate::remote::list_remotes()?,
     };
     let context = |slug: String| {
@@ -89,11 +92,13 @@ fn chosen_stores(slug: Option<&str>, ctx: &Context) -> Result<Vec<Context>> {
         if !store.exists() {
             return Err(HimitsuError::StoreNotFound(slug));
         }
-        // The selected project says nothing about other stores.
-        let recipients_path = ctx.recipients_path.clone().filter(|_| store == ctx.store);
+        if is_selected && store != ctx.store {
+            return Err(HimitsuError::InvalidReference(format!(
+                "{slug} is not the store that `--remote`, `--project` or `--store` selects"
+            )));
+        }
         Ok(Context {
             store,
-            recipients_path,
             ..ctx.clone()
         })
     };
