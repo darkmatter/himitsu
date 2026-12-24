@@ -100,9 +100,8 @@ pub struct SecretViewerView {
     ///
     /// Cloned from the app router so the view owns its data.
     ctx: Context,
-    /// Whether this store has a folder of the same name as the one that lists the
-    /// recipients of the project in use, although that project is on another store.
-    has_project_folder: bool,
+    /// Whether the project in use lists recipients of its own, in another store.
+    is_from_elsewhere: bool,
     /// The ciphertext that the document in the user's editor was made from.
     editing: Option<Vec<u8>>,
 }
@@ -116,11 +115,10 @@ impl SecretViewerView {
         // The viewer inherits the outer context but must operate against the
         // store the result came from, not whatever `ctx.store` happens to be.
         let mut ctx_owned = ctx.clone();
-        let mut has_project_folder = false;
+        let mut is_from_elsewhere = false;
         if store_path != ctx.store {
             ctx_owned.store = store_path.clone();
-            let folder = ctx_owned.recipients_path.take();
-            has_project_folder = folder.is_some_and(|dir| store_path.join(dir).exists());
+            is_from_elsewhere = ctx_owned.recipients_path.take().is_some();
         }
 
         // Best-effort eager decrypt so the metadata pane can show structured
@@ -151,7 +149,7 @@ impl SecretViewerView {
             status: None,
             mode: Mode::Normal,
             ctx: ctx_owned,
-            has_project_folder,
+            is_from_elsewhere,
             editing: None,
         }
     }
@@ -489,7 +487,8 @@ impl SecretViewerView {
         let meta = store::read_secret_meta(&self.store_path, &self.path)?;
         match meta.written_for() {
             Some(project_path) => Ok(project_path.map(str::to_string)),
-            None if self.has_project_folder => {
+            // It can be for a project of that store, and this one says nothing of it.
+            None if self.is_from_elsewhere => {
                 let name = format!("{} in {}", self.path, self.store_label);
                 Err(HimitsuError::UnclearRecipients(vec![name]))
             }
@@ -1398,7 +1397,7 @@ s3cret";
     }
 
     #[test]
-    fn finish_edit_does_not_look_for_a_project_in_another_store() {
+    fn an_old_secret_in_another_store_than_the_project_is_not_edited() {
         let (dir, ctx, path) = seeded_store_with_secret();
         let in_project = Context {
             store: dir.path().join("elsewhere"),
@@ -1416,21 +1415,17 @@ s3cret";
             SecretViewerView::new(&in_project, "test/repo".into(), store, path.clone())
         };
         let mut view = open();
+        assert!(matches!(view.begin_edit(), SecretViewerAction::None));
+        assert!(view.status.unwrap().0.contains("rekey --force"));
+
+        crate::cli::store_ops::rekey(&ctx, Some(&path)).unwrap();
+        let mut view = open();
         assert!(matches!(
             view.begin_edit(),
             SecretViewerAction::EditValue(_)
         ));
         view.finish_edit(Ok(Some(EDITED.to_string())));
         assert_eq!(view.read_decoded().unwrap().description, "edited");
-
-        // The secret could be for the folder of that name in its own store.
-        std::fs::create_dir(ctx.store.join("team")).unwrap();
-        let ciphertext = store::read_secret(&ctx.store, &path).unwrap();
-        std::fs::write(file.with_extension("age"), ciphertext).unwrap();
-        std::fs::remove_file(file).unwrap();
-        let mut view = open();
-        assert!(matches!(view.begin_edit(), SecretViewerAction::None));
-        assert!(view.status.unwrap().0.contains("rekey --force"));
     }
 
     #[test]
