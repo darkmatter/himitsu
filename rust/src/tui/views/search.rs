@@ -499,9 +499,8 @@ impl SearchView {
     fn select_store(&mut self, index: Option<usize>) {
         self.selected = index;
         if let Some(i) = index {
-            let (slug, path) = &self.stores[i];
+            let (_, path) = &self.stores[i];
             self.ctx.store.clone_from(path);
-            let project = self.project.as_ref().filter(|(project, _)| project == slug);
             if path == &self.invocation_store {
                 self.ctx
                     .recipients_path
@@ -510,7 +509,7 @@ impl SearchView {
                 self.ctx.recipients_path = store::load_store_config(path)
                     .ok()
                     .and_then(|cfg| cfg.recipients_path)
-                    .or_else(|| project.and_then(|(_, dir)| dir.clone()));
+                    .or_else(|| self.project_recipients(path));
             }
         } else {
             self.ctx.store.clone_from(&self.invocation_store);
@@ -521,6 +520,14 @@ impl SearchView {
         self.health = check_store_health(self.active_context());
         self.apply_theme();
         self.refresh_results();
+    }
+
+    /// The recipients folder that the project sets, if `store` is its store.
+    fn project_recipients(&self, store: &std::path::Path) -> Option<String> {
+        let (project, dir) = self.project.as_ref()?;
+        let mut stores = self.stores.iter();
+        let is_its_store = stores.any(|(slug, path)| slug == project && path == store);
+        dir.clone().filter(|_| is_its_store)
     }
 
     fn cycle_store(&mut self) {
@@ -842,7 +849,8 @@ impl SearchView {
     }
 
     fn run_sync(&mut self) -> SearchAction {
-        let synced = crate::cli::sync::sync_and_rekey(&mut self.ctx, None);
+        let project = self.project_recipients(&self.ctx.store);
+        let synced = crate::cli::sync::sync_and_rekey(&mut self.ctx, project.as_deref(), None);
         if self.ctx.store == self.invocation_store {
             self.invocation_recipients
                 .clone_from(&self.ctx.recipients_path);
