@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - `himitsu sync` no longer rekeys by default. `--rekey` rewrites only recipient-drifted secrets, and `himitsu rekey --force` rewrites every matched secret
 - Made `himitsu sync` skip commit and push for a store whose pull fails, continuing with remaining stores instead
-- `himitsu sync` pushes every local commit the remote lacks, always to `origin`, and exits non-zero when a store could not be synced or the rekey it was asked for failed
+- `himitsu sync` pushes every local commit the remote lacks, always to `origin`, and exits non-zero when a store could not be synced or the rekey it was asked for failed. It does not bring back a branch or commits that origin dropped
 - `himitsu sync` with `--remote`, `--project` or `--store` syncs only the store they select, as does the GitHub Action with its `remote` input. `himitsu sync org/repo` fails when that store is not checked out; it used to skip it
 - A secret stays with the recipients it was written for: the store's, or those of the project it was set in, if that sets a `recipients_path`. `rekey`, `sync`, `tag` and edits in the TUI used to encrypt it for the recipients in use where they ran, which opened a project's secret to the whole store. `himitsu rekey --force` still does that. Secrets from earlier versions do not record whom they are for: `himitsu rekey` treats them as before, while `himitsu sync --rekey` and the TUI's sync leave them to it
 
