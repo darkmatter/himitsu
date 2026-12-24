@@ -3501,6 +3501,51 @@ fn a_project_secret_stays_with_the_project_when_it_is_encrypted_again() {
 }
 
 #[test]
+fn sync_prefers_a_side_only_where_both_made_a_change() {
+    let (bare, mac, other) = two_machines();
+    let team = Team::new(&bare, &mac, &other);
+    mac.add_recipients_folder("ops");
+    mac.run(&["sync"]).success();
+    other.run(&["sync"]).success();
+
+    // Each gives the secret to another project, and only one changes its value.
+    team.run(&other, &["rekey", "--force", "prod/API_KEY"]);
+    let config = team.project.path().join("himitsu.yaml");
+    let ops = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(config, ops.replace("team", "ops")).unwrap();
+    team.run(&mac, &["set", "prod/API_KEY", "new"]);
+    mac.run(&["sync"])
+        .failure()
+        .stderr(predicate::str::contains("prod/API_KEY (who can read it)"));
+
+    mac.run(&["sync", "--prefer", "remote"]).success();
+    mac.assert_reads("prod/API_KEY", "new");
+    let file = mac.store().join(".himitsu/secrets/prod/API_KEY.yaml");
+    assert!(
+        std::fs::read_to_string(file)
+            .unwrap()
+            .contains(".himitsu/team")
+    );
+}
+
+#[test]
+fn sync_does_not_drop_a_project_that_it_cannot_encrypt_for() {
+    let (bare, mac, other) = two_machines();
+    let team = Team::new(&bare, &mac, &other);
+    // The remote's new value is not for this machine.
+    other.run(&["recipient", "rm", "self"]).success();
+    other.run(&["set", "prod/API_KEY", "theirs"]).success();
+    team.run(&mac, &["rekey", "--force", "prod/API_KEY"]);
+
+    mac.run(&["sync", "--prefer", "remote"])
+        .failure()
+        .stderr(predicate::str::contains("prod/API_KEY"));
+    mac.run(&["sync", "--prefer", "local"]).success();
+    mac.assert_reads("prod/API_KEY", "old");
+    team.assert_private("prod/API_KEY");
+}
+
+#[test]
 fn sync_asks_who_an_edit_from_an_earlier_version_is_for() {
     let (bare, mac, other) = two_machines();
     let team = Team::new(&bare, &mac, &other);
