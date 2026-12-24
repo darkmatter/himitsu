@@ -633,11 +633,11 @@ pulling someone's rekey is kept. Only the value you ended with is sent, not the
 ones you wrote on the way there.
 
 If both sides changed a secret's value, or whom it is for, sync stops and exits
-non-zero until you pass `--prefer`, which settles only what both changed. It also
-stops at an edit that an earlier version of himitsu made, since that does not say
-whom the secret is for, and tells you how to settle it. Until then your secrets
-stay as they are and nothing is pushed, though changes you had not committed yet
-are now a local commit.
+non-zero until you pass `--prefer`, which settles only what both changed. Deleting
+a secret counts as changing both. Sync also stops at an edit that an earlier
+version of himitsu made, since that does not say whom the secret is for, and tells
+you how to settle it. Until then your secrets stay as they are and nothing is
+pushed, though changes you had not committed yet are now a local commit.
 
 Do not merge or rebase a store with plain git. Git merges ciphertext line by
 line, and under `pull.rebase` the "ours" in `git pull -X ours` is the *remote*
