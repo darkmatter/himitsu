@@ -3475,6 +3475,26 @@ fn set_does_not_move_a_secret_to_another_project() {
 }
 
 #[test]
+fn rekey_fails_for_a_project_that_lists_nobody() {
+    let (bare, mac, other) = two_machines();
+    let team = Team::new(&bare, &mac, &other);
+    team.run(&mac, &["set", "prod/TEAM", "x"]);
+    std::fs::remove_dir_all(mac.store().join(".himitsu/team")).unwrap();
+    for command in [&["rekey"][..], &["sync", "--rekey"]] {
+        mac.run(command)
+            .failure()
+            .stderr(predicate::str::contains("prod/TEAM"));
+    }
+
+    // A `.age` file does not record who can read it.
+    std::fs::write(mac.store().join(".himitsu/secrets/prod/OLD.age"), "x").unwrap();
+    std::fs::remove_dir_all(mac.store().join(".himitsu/recipients")).unwrap();
+    mac.run(&["rekey", "prod/OLD"])
+        .failure()
+        .stderr(predicate::str::contains("prod/OLD"));
+}
+
+#[test]
 fn sync_does_not_open_a_project_secret_to_the_whole_store() {
     let (bare, mac, other) = two_machines();
     let team = Team::new(&bare, &mac, &other);

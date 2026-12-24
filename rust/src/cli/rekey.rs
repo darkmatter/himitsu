@@ -62,6 +62,7 @@ pub fn rekey_store(ctx: &Context, path_prefix: Option<&str>, scope: Scope) -> Re
     };
 
     let mut done = Rekeyed::default();
+    let mut for_nobody = Vec::new();
     for path in &paths_to_process {
         let meta = store::read_secret_meta(&ctx.store, path)?;
         let in_use = ctx.recipients_path.as_deref();
@@ -74,12 +75,17 @@ pub fn rekey_store(ctx: &Context, path_prefix: Option<&str>, scope: Scope) -> Re
             if is_current(&meta, &recipients) {
                 continue;
             }
+            if scope == Scope::Known && meta.written_for().is_none() {
+                done.left += 1;
+                continue;
+            }
+            if recipients.is_empty() {
+                for_nobody.push(path.as_str());
+                continue;
+            }
             // A project's secret is for its own people to re-encrypt.
-            let is_mine = meta.project_recipients_path.is_none()
-                || identities
-                    .iter()
-                    .any(|id| recipients.contains(&id.to_public()));
-            if !is_mine || (scope == Scope::Known && meta.written_for().is_none()) {
+            let is_mine = |id: &Identity| recipients.contains(&id.to_public());
+            if meta.project_recipients_path.is_some() && !identities.iter().any(is_mine) {
                 done.left += 1;
                 continue;
             }
@@ -88,15 +94,25 @@ pub fn rekey_store(ctx: &Context, path_prefix: Option<&str>, scope: Scope) -> Re
         write_value(&ctx.store, path, value, project_path)?;
         done.count += 1;
     }
+    if !for_nobody.is_empty() {
+        return Err(HimitsuError::Recipient(format!(
+            "the folder that lists who these are for is empty: {}. Whoever could read them \
+             still can. Add a recipient there, delete them, or give them to others with \
+             `himitsu rekey --force <secret>`",
+            for_nobody.join(", ")
+        )));
+    }
     Ok(done)
 }
 
 /// Whether the recipients recorded in a secret are `recipients`.
+///
+/// Never so if there are none: a `.age` file does not record any either.
 pub(super) fn is_current(meta: &store::SecretMeta, recipients: &[Recipient]) -> bool {
     let mut recorded = meta.recipients.clone();
     recorded.sort();
     recorded.dedup();
-    recipients.iter().map(ToString::to_string).eq(recorded)
+    !recipients.is_empty() && recipients.iter().map(ToString::to_string).eq(recorded)
 }
 
 /// Decrypt the current value of the secret at `path`.
