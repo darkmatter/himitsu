@@ -15,14 +15,15 @@ use crate::tui::{icons, theme};
 pub enum StoreHealth {
     /// Store checkout is up to date with its remote tracking branch.
     Synced,
-    /// Local checkout is behind its remote by N commit(s).
-    Behind(u32),
-    /// Local checkout has N commit(s) its remote lacks.
-    Unpushed(u32),
-    /// Working tree has uncommitted local changes.
-    Dirty,
-    /// Both behind remote AND has local changes.
-    BehindAndDirty(u32),
+    /// The checkout and its remote differ.
+    OutOfSync {
+        /// Commits that the checkout lacks.
+        behind: u32,
+        /// Commits that the remote lacks.
+        unpushed: u32,
+        /// Whether there are changes that are not even committed.
+        dirty: bool,
+    },
     /// Store directory is not a git repo.
     NotGit,
     /// Git repo exists but has no remote configured.
@@ -40,10 +41,24 @@ pub enum StoreHealth {
 pub fn render_health_pill(label: &str, health: &StoreHealth) -> Vec<Span<'static>> {
     let (status, color) = match health {
         StoreHealth::Synced => ("synced".to_string(), theme::success()),
-        StoreHealth::Behind(n) => (format!("{n} behind"), theme::warning()),
-        StoreHealth::Unpushed(n) => (format!("{n} not pushed"), theme::warning()),
-        StoreHealth::Dirty => ("dirty".to_string(), theme::danger()),
-        StoreHealth::BehindAndDirty(n) => (format!("{n} behind + dirty"), theme::danger()),
+        StoreHealth::OutOfSync {
+            behind,
+            unpushed,
+            dirty,
+        } => {
+            let parts = [
+                (*behind > 0).then(|| format!("{behind} behind")),
+                (*unpushed > 0).then(|| format!("{unpushed} not pushed")),
+                dirty.then(|| "dirty".to_string()),
+            ];
+            let color = if *dirty {
+                theme::danger()
+            } else {
+                theme::warning()
+            };
+            let parts: Vec<String> = parts.into_iter().flatten().collect();
+            (parts.join(" + "), color)
+        }
         StoreHealth::NotGit => ("not a git repo".to_string(), theme::warning()),
         StoreHealth::NoRemote => ("no remote".to_string(), theme::warning()),
         StoreHealth::NotPushed => ("not pushed".to_string(), theme::warning()),
@@ -132,12 +147,13 @@ pub fn check_store_health(ctx: &Context) -> StoreHealth {
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
 
-    match (behind > 0, dirty) {
-        (true, true) => StoreHealth::BehindAndDirty(behind),
-        (true, false) => StoreHealth::Behind(behind),
-        (false, true) => StoreHealth::Dirty,
-        (false, false) if unpushed > 0 => StoreHealth::Unpushed(unpushed),
-        (false, false) => StoreHealth::Synced,
+    if behind == 0 && unpushed == 0 && !dirty {
+        return StoreHealth::Synced;
+    }
+    StoreHealth::OutOfSync {
+        behind,
+        unpushed,
+        dirty,
     }
 }
 
@@ -149,7 +165,11 @@ fn store_health_override() -> Option<StoreHealth> {
         "not-pushed" | "not_pushed" => Some(StoreHealth::NotPushed),
         "not-git" | "not_git" => Some(StoreHealth::NotGit),
         "not-recipient" | "not_recipient" => Some(StoreHealth::NotRecipient),
-        "dirty" => Some(StoreHealth::Dirty),
+        "dirty" => Some(StoreHealth::OutOfSync {
+            behind: 0,
+            unpushed: 0,
+            dirty: true,
+        }),
         "unknown" => Some(StoreHealth::Unknown),
         _ => None,
     }
