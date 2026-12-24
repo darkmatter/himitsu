@@ -353,6 +353,14 @@ impl Context {
                 continue;
             }
             match self.git.push(&sm) {
+                Ok(_) if self.git.has_unpushed_commits(&sm) => {
+                    // Who clones the store gets the submodule from its origin.
+                    eprintln!(
+                        "warning: submodule at {} was pushed, but not to its origin.",
+                        sm.display()
+                    );
+                    submodule_push_failed = true;
+                }
                 Ok(_) => debug!("pushed submodule {}", sm.display()),
                 Err(e) => {
                     eprintln!(

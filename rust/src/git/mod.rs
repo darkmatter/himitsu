@@ -376,9 +376,9 @@ pub fn outdated_submodules(cwd: &Path) -> Vec<String> {
 }
 
 /// Returns true when the branch that is checked out at `cwd` has commits that no
-/// branch of a remote has. It does not need an upstream for that.
+/// branch on origin has. It does not need an upstream for that.
 pub fn has_unpushed_commits(cwd: &Path) -> bool {
-    let unpushed = ["rev-list", "--count", "HEAD", "--not", "--remotes"];
+    let unpushed = ["rev-list", "--count", "HEAD", "--not", "--remotes=origin"];
     run(&["symbolic-ref", "--quiet", "HEAD"], cwd).is_ok()
         && run(&unpushed, cwd).is_ok_and(|count| count.trim() != "0")
 }

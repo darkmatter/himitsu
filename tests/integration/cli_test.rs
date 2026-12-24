@@ -4116,6 +4116,33 @@ fn an_edit_on_a_submodule_branch_without_an_upstream_is_reported() {
 }
 
 #[test]
+fn a_submodule_that_was_only_pushed_to_a_fork_holds_back_the_store() {
+    let (bare, mac, other) = two_machines();
+    let path = ".himitsu/secrets/shared";
+    let _shared = submodule_that_moved_on(&mac, &other, path);
+    let recorded = || git_in(bare.path(), &["rev-parse", &format!("main:{path}")]).stdout;
+    let before = recorded();
+
+    let fork = TempDir::new().unwrap();
+    git_in(fork.path(), &["init", "--bare", "-b", "main"]);
+    let url = fork.path().to_string_lossy();
+    mac.git(&["-C", path, "remote", "add", "fork", &url]);
+    mac.git(&["-C", path, "push", "--set-upstream", "fork", "HEAD:main"]);
+    for args in [&["set", "shared/KEY", "new"][..], &["check"]] {
+        mac.run(args);
+        assert_eq!(recorded(), before);
+    }
+    mac.run(&["sync"])
+        .failure()
+        .stderr(predicate::str::contains("submodule"));
+    assert_eq!(recorded(), before);
+
+    mac.git(&["-C", path, "push", "origin", "HEAD:main"]);
+    mac.run(&["sync"]).success();
+    assert_ne!(recorded(), before);
+}
+
+#[test]
 fn a_submodule_that_could_not_be_updated_is_not_taken_back() {
     let (bare, mac, other) = two_machines();
     let shared = submodule_that_moved_on(&mac, &other, ".himitsu/shared");
