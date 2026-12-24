@@ -302,6 +302,21 @@ pub fn list_submodules(cwd: &Path) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
+/// Paths of the submodules whose checkout lacks the commit that the repo at
+/// `cwd` records for them, as after a pull that could not update them.
+pub fn outdated_submodules(cwd: &Path) -> Vec<String> {
+    let outdated = |submodule: std::path::PathBuf| {
+        let path = submodule.strip_prefix(cwd).ok()?.to_str()?.to_string();
+        let recorded = run(&["rev-parse", "--verify", &format!(":{path}")], cwd).ok()?;
+        let args = ["merge-base", "--is-ancestor", recorded.trim(), "HEAD"];
+        run(&args, &submodule).is_err().then_some(path)
+    };
+    list_submodules(cwd)
+        .into_iter()
+        .filter_map(outdated)
+        .collect()
+}
+
 /// Returns true when the repo at `cwd` has commits ahead of its upstream.
 /// Returns false when no upstream is configured — treat as nothing to push.
 pub fn has_unpushed_commits(cwd: &Path) -> bool {

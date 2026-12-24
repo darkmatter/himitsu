@@ -207,10 +207,20 @@ impl Context {
 
     /// Commit whatever has changed under `path`, along with what is staged.
     fn commit_all(&self, repo: &std::path::Path, path: &str, message: &str) -> Result<bool> {
+        // A submodule that a pull could not update is not a change. Staging it
+        // would take back what was pulled.
+        let outdated: Vec<String> = crate::git::outdated_submodules(repo)
+            .iter()
+            .map(|submodule| format!(":(exclude,literal){submodule}"))
+            .collect();
+        let paths: Vec<&str> = std::iter::once(path)
+            .chain(outdated.iter().map(String::as_str))
+            .collect();
         // `git add` fails on a path that has no files yet.
-        let changed = self.git.run(&["status", "--porcelain", "--", path], repo)?;
-        if !changed.trim().is_empty() {
-            self.git.run(&["add", "--all", "--", path], repo)?;
+        let status = [&["status", "--porcelain", "--"], &paths[..]].concat();
+        if !self.git.run(&status, repo)?.trim().is_empty() {
+            let add = [&["add", "--all", "--"], &paths[..]].concat();
+            self.git.run(&add, repo)?;
         }
         if self.git.run(&["diff", "--cached", "--quiet"], repo).is_ok() {
             return Ok(false);
