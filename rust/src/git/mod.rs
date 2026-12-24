@@ -133,11 +133,66 @@ pub fn count_commits(range: &str, cwd: &Path) -> Result<usize> {
 
 /// The commit at the tip of the local branch `branch`, or `None` if it has none.
 pub fn branch_tip(branch: &str, cwd: &Path) -> Result<Option<String>> {
+    tip(&format!("refs/heads/{branch}"), cwd)
+}
+
+/// The commit that the ref `name` is at, or `None` if there is no such ref.
+fn tip(name: &str, cwd: &Path) -> Result<Option<String>> {
     // Unlike `rev-parse`, this fails only when Git cannot look, not when there
     // is nothing to find.
-    let name = format!("refs/heads/{branch}");
-    let tip = run(&["for-each-ref", "--format=%(objectname)", &name], cwd)?;
+    let tip = run(&["for-each-ref", "--format=%(objectname)", name], cwd)?;
     Ok(tip.lines().next().map(str::to_string))
+}
+
+/// The ref that remembers what `branch` on origin was at. It is in full, because
+/// for `origin/<branch>` Git first looks for a tag or a local branch of that name.
+pub fn origin_ref(branch: &str) -> String {
+    format!("refs/remotes/origin/{branch}")
+}
+
+/// Fetch `branch` from origin and return the commit that it is at, or `None` if
+/// origin is empty and has never had it, as far as this repo knows.
+pub fn fetch_branch(branch: &str, cwd: &Path) -> Result<Option<String>> {
+    let origin_ref = origin_ref(branch);
+    let refspec = format!("+refs/heads/{branch}:{origin_ref}");
+    if let Err(e) = run(&["fetch", "--quiet", "origin", &refspec], cwd) {
+        // Without that branch on origin, this fails and the ref stays as it was.
+        let branches = run(&["ls-remote", "--heads", "origin"], cwd)?;
+        let name = format!("\trefs/heads/{branch}");
+        let known = tip(&origin_ref, cwd)?;
+        return match known {
+            _ if branches.lines().any(|line| line.ends_with(&name)) => Err(e),
+            None if branches.is_empty() => Ok(None),
+            None => Err(HimitsuError::Git(format!(
+                "origin has no branch named {branch}"
+            ))),
+            Some(_) => Err(HimitsuError::Git(format!(
+                "origin no longer has a branch named {branch}; push it with git if it should"
+            ))),
+        };
+    }
+    tip(&origin_ref, cwd)
+}
+
+/// Push the current commit to `branch` on origin, if that is still at the commit
+/// that was last fetched from it or pushed to it.
+///
+/// A plain push would bring back what origin has dropped since.
+pub fn push_branch(branch: &str, cwd: &Path) -> Result<()> {
+    let origin_ref = origin_ref(branch);
+    let head = run(&["rev-parse", "HEAD"], cwd)?;
+    let head = head.trim();
+    let last = tip(&origin_ref, cwd)?.unwrap_or_default();
+    if !last.is_empty() {
+        // The option below would let a push drop commits, if these were missing here.
+        run(&["merge-base", "--is-ancestor", &last, head], cwd)?;
+    }
+    let expected = format!("--force-with-lease=refs/heads/{branch}:{last}");
+    let refspec = format!("{head}:refs/heads/{branch}");
+    run(&["push", &expected, "origin", &refspec], cwd)?;
+    // So that a plain `git push` goes there too. The commits are there either way.
+    let _ = run(&["branch", "--set-upstream-to", &origin_ref], cwd);
+    Ok(())
 }
 
 /// Move the current branch, and the files, from the commit `from` to `to`.
@@ -176,7 +231,7 @@ pub fn pull_or_checkout_origin(cwd: &Path) -> Result<()> {
     }
 
     let branch = origin_default_branch(cwd)?;
-    let upstream = format!("origin/{branch}");
+    let upstream = origin_ref(&branch);
     let tip = branch_tip(&branch, cwd)?;
     let current = run(&["branch", "--show-current"], cwd)?;
     let current = current.trim();
@@ -225,8 +280,9 @@ fn ensure_nothing_unpushed(commit: &str, upstream: &str, cwd: &Path) -> Result<(
         "Run `himitsu sync` to deliver them."
     };
     Err(HimitsuError::NotPushed(format!(
-        "{} has commits that are not on {upstream}. {advice}",
-        cwd.display()
+        "{} has commits that are not on {}. {advice}",
+        cwd.display(),
+        upstream.trim_start_matches("refs/remotes/")
     )))
 }
 
@@ -241,7 +297,7 @@ fn origin_default_branch(cwd: &Path) -> Result<String> {
     }
 
     for branch in ["main", "master"] {
-        if run(&["rev-parse", "--verify", &format!("origin/{branch}")], cwd).is_ok() {
+        if tip(&origin_ref(branch), cwd)?.is_some() {
             return Ok(branch.to_string());
         }
     }
@@ -457,6 +513,36 @@ mod tests {
         move_branch(&meanwhile, &to, tmp.path()).unwrap();
         assert_eq!(branch_tip("main", tmp.path()).unwrap(), Some(to));
         assert_eq!(status(tmp.path()).unwrap(), "");
+    }
+
+    #[test]
+    fn push_branch_does_not_bring_back_what_origin_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("origin");
+        let first = repo_with(&origin, "a");
+        let second = commit_file(&origin, "a", "second");
+        run(&["checkout", "--detach"], &origin).unwrap();
+        let local = tmp.path().join("local");
+        let url = origin.to_str().unwrap();
+        run(&["clone", url, local.to_str().unwrap()], tmp.path()).unwrap();
+        let mine = commit_file(&local, "b", "mine");
+
+        for (args, left) in [
+            (&["update-ref", "refs/heads/main", &first][..], Some(&first)),
+            (&["update-ref", "-d", "refs/heads/main"], None),
+        ] {
+            run(args, &origin).unwrap();
+            assert!(push_branch("main", &local).is_err());
+            assert_eq!(branch_tip("main", &origin).unwrap().as_ref(), left);
+        }
+
+        run(&["update-ref", "refs/heads/main", &second], &origin).unwrap();
+        push_branch("main", &local).unwrap();
+        assert_eq!(branch_tip("main", &origin).unwrap(), Some(mine));
+
+        // It never drops commits either, though these are all known here.
+        run(&["reset", "--hard", &first], &local).unwrap();
+        assert!(push_branch("main", &local).is_err());
     }
 
     #[test]

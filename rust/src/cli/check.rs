@@ -172,7 +172,7 @@ fn check_store(slug: &str, store_path: &Path, offline: bool) -> Result<StoreStat
     };
 
     // Verify that the remote tracking branch exists
-    let remote_ref = format!("origin/{branch}");
+    let remote_ref = crate::git::origin_ref(&branch);
     let tracking_exists =
         crate::git::run(&["rev-parse", "--verify", &remote_ref], store_path).is_ok();
 
