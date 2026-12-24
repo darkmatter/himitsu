@@ -3742,9 +3742,9 @@ fn an_old_envelope_for_someone_else_is_not_read_as_its_ciphertext() {
     outsider.run(&["read", "prod/OLD"]).failure();
 }
 
-#[test]
-fn a_submodule_that_could_not_be_updated_is_not_taken_back() {
-    let (bare, mac, other) = two_machines();
+/// Give the store a submodule at `path`, and publish a new version of it that
+/// only `mac` has. Returns the submodule's remote.
+fn submodule_that_moved_on(mac: &Machine, other: &Machine, path: &str) -> TempDir {
     let shared = TempDir::new().unwrap();
     git_in(shared.path(), &["init", "--bare", "-b", "main"]);
     let work = TempDir::new().unwrap();
@@ -3758,14 +3758,46 @@ fn a_submodule_that_could_not_be_updated_is_not_taken_back() {
         git_in(work.path(), &["push", "origin", "HEAD:main"]);
     };
     publish("one");
-    mac.git(&["submodule", "add", &url, ".himitsu/shared"]);
+    mac.git(&["submodule", "add", &url, path]);
     mac.run(&["sync"]).success();
     other.run(&["sync"]).success();
     other.git(&["submodule", "update", "--init"]);
 
     publish("two");
-    mac.git(&["-C", ".himitsu/shared", "pull"]);
+    mac.git(&["-C", path, "pull"]);
     mac.run(&["sync"]).success();
+    shared
+}
+
+#[test]
+fn an_edit_in_a_submodule_that_is_behind_is_reported() {
+    let (_bare, mac, other) = two_machines();
+    let path = ".himitsu/secrets/shared";
+    let _shared = submodule_that_moved_on(&mac, &other, path);
+    other.git(&["pull", "--no-recurse-submodules"]);
+
+    other
+        .run(&["set", "shared/KEY", "new"])
+        .success()
+        .stderr(predicate::str::contains("submodule"));
+    for _ in 0..2 {
+        other
+            .run(&["sync"])
+            .failure()
+            .stderr(predicate::str::contains("submodule"));
+        other.assert_reads("shared/KEY", "new");
+    }
+
+    other.git(&["-C", path, "pull", "--rebase"]);
+    other.run(&["sync"]).success();
+    mac.run(&["sync"]).success();
+    mac.assert_reads("shared/KEY", "new");
+}
+
+#[test]
+fn a_submodule_that_could_not_be_updated_is_not_taken_back() {
+    let (bare, mac, other) = two_machines();
+    let shared = submodule_that_moved_on(&mac, &other, ".himitsu/shared");
     let recorded = || {
         let tree = git_in(bare.path(), &["rev-parse", "main:.himitsu/shared"]);
         String::from_utf8(tree.stdout).unwrap()

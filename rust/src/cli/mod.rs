@@ -182,17 +182,28 @@ impl Context {
         };
 
         let mut left_behind = None;
+        let outdated = crate::git::outdated_submodules(&git_root);
         for sm in crate::git::list_submodules(&git_root) {
+            let is_outdated = outdated.iter().any(|path| git_root.join(path) == sm);
             let status = self.git.run(&["status", "--porcelain"], &sm);
-            if status.as_ref().is_ok_and(|s| s.trim().is_empty()) {
-                continue;
-            }
-            let committed = status
-                .and_then(|_| self.git.ensure_on_branch(&sm))
-                .and_then(|()| self.commit_all(&sm, ".", message));
-            if let Err(e) = committed {
-                left_behind.get_or_insert(format!("submodule at {}: {e}", sm.display()));
-            }
+            let committed = if status.as_ref().is_ok_and(|s| s.trim().is_empty()) {
+                Ok(false)
+            } else {
+                status
+                    .and_then(|_| self.git.ensure_on_branch(&sm))
+                    .and_then(|()| self.commit_all(&sm, ".", message))
+            };
+            let why = match committed {
+                Err(e) => e.to_string(),
+                // `commit_all` keeps the store on the version that it has.
+                Ok(_) if is_outdated && self.git.has_unpushed_commits(&sm) => {
+                    "it has changes, but lacks the version that the store is on. \
+                     Pull that with git, then run `himitsu sync`"
+                        .to_string()
+                }
+                Ok(_) => continue,
+            };
+            left_behind.get_or_insert(format!("submodule at {}: {why}", sm.display()));
         }
         let committed = self
             .commit_all(&git_root, ".himitsu", message)
