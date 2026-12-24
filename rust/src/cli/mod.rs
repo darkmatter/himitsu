@@ -449,6 +449,10 @@ impl ContextSelector {
             return Ok(Self::Remote(slug.clone()));
         }
         if let Some(path) = &cli.store {
+            if path.is_empty() {
+                // This would pass for not having the option.
+                return Err(HimitsuError::InvalidConfig("--store needs a path".into()));
+            }
             return Ok(Self::Store(PathBuf::from(path)));
         }
         if let Some(project) = &cli.project {
