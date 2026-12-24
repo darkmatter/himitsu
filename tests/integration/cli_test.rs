@@ -3431,20 +3431,20 @@ fn sync_encrypts_for_the_recipients_folder_it_pulled() {
 fn a_project_secret_stays_with_the_project_when_the_store_changes_folders() {
     let (bare, mac, other) = two_machines();
     let team = Team::new(&bare, &mac, &other);
-    // While the store sets a folder of its own, that one applies.
-    other.add_recipients_folder("ops");
-    other.use_recipients_folder("ops");
-    other.run(&["sync"]).success();
-    mac.run(&["sync"]).success();
-    team.run(&mac, &["set", "prod/API_KEY", "new"]);
+    team.run(&mac, &["set", "prod/TEAM", "old"]);
 
+    // The new folder lists the same people as the old one.
+    let himitsu = mac.store().join(".himitsu");
+    std::fs::rename(himitsu.join("recipients"), himitsu.join("all")).unwrap();
+    mac.use_recipients_folder("all");
+    for command in [&["sync", "--rekey"][..], &["set", "prod/TEAM", "new"]] {
+        mac.run(command).success();
+        team.assert_private("prod/TEAM");
+    }
+    team.run(&mac, &["set", "prod/TEAM2", "new"]);
+    team.assert_private("prod/TEAM2");
     other.run(&["sync"]).success();
-    std::fs::remove_file(other.store().join(".himitsu/config.yaml")).unwrap();
-    other.run(&["sync"]).success();
-    mac.run(&["sync", "--rekey"]).success();
-    team.assert_private("prod/API_KEY");
-    other.run(&["sync"]).success();
-    other.assert_reads("prod/API_KEY", "new");
+    other.assert_reads("prod/TEAM", "new");
 }
 
 #[test]
