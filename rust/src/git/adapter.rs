@@ -21,7 +21,7 @@ pub trait GitAdapter: Send + Sync {
     /// Returns true when the repo has at least one named remote configured.
     fn has_any_remote(&self, cwd: &Path) -> bool;
 
-    /// Returns true when the repo has commits ahead of its upstream.
+    /// Returns true when the repo has commits that no branch of a remote has.
     fn has_unpushed_commits(&self, cwd: &Path) -> bool;
 
     /// List absolute paths of initialized submodules for the repo at `cwd`.

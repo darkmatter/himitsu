@@ -304,11 +304,12 @@ pub fn list_submodules(cwd: &Path) -> Vec<std::path::PathBuf> {
 }
 
 /// Paths of the submodules whose checkout lacks the commit that the repo at
-/// `cwd` records for them, as after a pull that could not update them.
+/// `cwd` is on for them, as after a pull that could not update them.
 pub fn outdated_submodules(cwd: &Path) -> Vec<String> {
     let outdated = |submodule: std::path::PathBuf| {
         let path = submodule.strip_prefix(cwd).ok()?.to_str()?.to_string();
-        let recorded = run(&["rev-parse", "--verify", &format!(":{path}")], cwd).ok()?;
+        // Not the staged commit: `git add -A` stages the one of the checkout.
+        let recorded = run(&["rev-parse", "--verify", &format!("HEAD:{path}")], cwd).ok()?;
         let args = ["merge-base", "--is-ancestor", recorded.trim(), "HEAD"];
         run(&args, &submodule).is_err().then_some(path)
     };
@@ -318,13 +319,12 @@ pub fn outdated_submodules(cwd: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Returns true when the repo at `cwd` has commits ahead of its upstream.
-/// Returns false when no upstream is configured — treat as nothing to push.
+/// Returns true when the branch that is checked out at `cwd` has commits that no
+/// branch of a remote has. It does not need an upstream for that.
 pub fn has_unpushed_commits(cwd: &Path) -> bool {
-    match run(&["rev-list", "--count", "@{u}..HEAD"], cwd) {
-        Ok(out) => out.trim().parse::<u32>().map(|n| n > 0).unwrap_or(false),
-        Err(_) => false,
-    }
+    let unpushed = ["rev-list", "--count", "HEAD", "--not", "--remotes"];
+    run(&["symbolic-ref", "--quiet", "HEAD"], cwd).is_ok()
+        && run(&unpushed, cwd).is_ok_and(|count| count.trim() != "0")
 }
 
 /// Move the repo at `cwd` from detached HEAD onto its default branch, but

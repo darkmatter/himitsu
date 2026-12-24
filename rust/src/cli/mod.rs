@@ -218,12 +218,18 @@ impl Context {
     fn commit_all(&self, repo: &std::path::Path, path: &str, message: &str) -> Result<bool> {
         // A submodule that a pull could not update is not a change. Staging it
         // would take back what was pulled.
-        let outdated: Vec<String> = crate::git::outdated_submodules(repo)
+        let outdated = crate::git::outdated_submodules(repo);
+        for submodule in &outdated {
+            let path = format!(":(literal){submodule}");
+            self.git
+                .run(&["reset", "--quiet", "HEAD", "--", &path], repo)?;
+        }
+        let excluded: Vec<String> = outdated
             .iter()
             .map(|submodule| format!(":(exclude,literal){submodule}"))
             .collect();
         let paths: Vec<&str> = std::iter::once(path)
-            .chain(outdated.iter().map(String::as_str))
+            .chain(excluded.iter().map(String::as_str))
             .collect();
         // `git add` fails on a path that has no files yet.
         let status = [&["status", "--porcelain", "--"], &paths[..]].concat();
