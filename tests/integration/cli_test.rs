@@ -4035,6 +4035,24 @@ fn an_edit_in_a_submodule_that_is_behind_is_reported() {
 }
 
 #[test]
+fn an_edit_on_a_submodule_branch_without_an_upstream_is_reported() {
+    let (_bare, mac, other) = two_machines();
+    let path = ".himitsu/secrets/shared";
+    let _shared = submodule_that_moved_on(&mac, &other, path);
+    other.git(&["pull", "--no-recurse-submodules"]);
+    other.git(&["-C", path, "checkout", "-b", "mine"]);
+
+    other
+        .run(&["set", "shared/KEY", "new"])
+        .success()
+        .stderr(predicate::str::contains("submodule"));
+    other
+        .run(&["sync"])
+        .failure()
+        .stderr(predicate::str::contains("submodule"));
+}
+
+#[test]
 fn a_submodule_that_could_not_be_updated_is_not_taken_back() {
     let (bare, mac, other) = two_machines();
     let shared = submodule_that_moved_on(&mac, &other, ".himitsu/shared");
@@ -4053,6 +4071,7 @@ fn a_submodule_that_could_not_be_updated_is_not_taken_back() {
         .success();
     other.run(&["sync"]).failure();
     other.run(&["sync"]).failure();
+    other.git(&["add", "-A"]);
     other.run(&["set", "prod/API_KEY", "newer"]).success();
     assert_eq!(recorded(), two, "the submodule went back to an old commit");
 
