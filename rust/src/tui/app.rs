@@ -19,7 +19,10 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use crate::cli::Context;
 pub use crate::tui::hint::Hint;
 use crate::tui::keymap::{CHORD_TIMEOUT, Dispatch, KeyAction, KeyMap};
-use crate::tui::layout::{CONFIRM_POPUP_HEIGHT, CONFIRM_POPUP_WIDTH,CANVAS_MIN_HEIGHT, FOOTER_HEIGHT, centered_length_rect};
+use crate::tui::layout::{
+    CANVAS_MIN_HEIGHT, CONFIRM_POPUP_HEIGHT, CONFIRM_POPUP_WIDTH, FOOTER_HEIGHT,
+    centered_length_rect,
+};
 use crate::tui::theme;
 pub use crate::tui::toast::{Toast, ToastKind};
 use crate::tui::views::help::{HelpAction, HelpView};
