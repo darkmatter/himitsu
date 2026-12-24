@@ -382,9 +382,7 @@ impl App {
                     && !search.restore_store(&path)
                 {
                     // The picker also accepts paths outside the registered checkouts.
-                    self.ctx.recipients_path = crate::remote::store::load_store_config(&path)
-                        .ok()
-                        .and_then(|cfg| cfg.recipients_path);
+                    self.ctx.recipients_path = None;
                     self.ctx.store = path;
                     let mut view = SearchView::new(&self.ctx);
                     view.set_theme_names(self.theme_names.clone());

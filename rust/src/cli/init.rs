@@ -462,7 +462,7 @@ fn pull_existing_store(store: &Path) -> bool {
     match crate::git::pull_or_checkout_origin(store) {
         Ok(_) => true,
         Err(e) => {
-            tracing::debug!("failed to restore {} from origin: {e}", store.display());
+            eprintln!("warning: kept the local store as it is: {e}");
             false
         }
     }

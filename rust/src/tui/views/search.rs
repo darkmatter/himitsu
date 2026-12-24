@@ -507,10 +507,7 @@ impl SearchView {
                     .recipients_path
                     .clone_from(&self.invocation_recipients);
             } else {
-                self.ctx.recipients_path = store::load_store_config(path)
-                    .ok()
-                    .and_then(|cfg| cfg.recipients_path)
-                    .or_else(|| project.and_then(|(_, dir)| dir.clone()));
+                self.ctx.recipients_path = project.and_then(|(_, dir)| dir.clone());
             }
         } else {
             self.ctx.store.clone_from(&self.invocation_store);
@@ -842,36 +839,19 @@ impl SearchView {
     }
 
     fn run_sync(&mut self) -> SearchAction {
-        use crate::cli::store_ops;
-
-        if let Err(e) = crate::git::pull(&self.active_context().store) {
-            return SearchAction::CommandFailed(format!("sync pull failed: {e}"));
-        }
-        match store_ops::rekey(self.active_context(), None) {
-            Ok(n) => {
-                self.recollect();
-                self.health = check_store_health(self.active_context());
-                SearchAction::Synced(format!("pulled, {n} secret(s) rekeyed"))
-            }
-            Err(e) => SearchAction::CommandFailed(format!("sync rekey failed: {e}")),
+        let synced = crate::cli::sync::sync_and_rekey(self.active_context(), None);
+        self.recollect();
+        self.health = check_store_health(self.active_context());
+        match synced {
+            Ok(summary) => SearchAction::Synced(summary),
+            Err(e) => SearchAction::CommandFailed(format!("sync failed: {e}")),
         }
     }
 
     fn run_rekey(&self) -> SearchAction {
         use crate::cli::store_ops;
-        let ctx = self.active_context();
-        match store_ops::rekey(ctx, None) {
-            Ok(n) => {
-                let recipients = crate::crypto::age::collect_recipients(
-                    &ctx.store,
-                    ctx.recipients_path.as_deref(),
-                )
-                .map(|r| r.len())
-                .unwrap_or(0);
-                SearchAction::Rekeyed(format!(
-                    "{n} secret(s) rekeyed for {recipients} recipient(s)"
-                ))
-            }
+        match store_ops::rekey(self.active_context(), None) {
+            Ok(n) => SearchAction::Rekeyed(format!("{n} secret(s) rekeyed")),
             Err(e) => SearchAction::CommandFailed(format!("rekey failed: {e}")),
         }
     }
@@ -2305,7 +2285,7 @@ mod tests {
 
         let recipients = crate::crypto::age::collect_recipients(&store, None).unwrap();
         let ct = crate::crypto::age::encrypt(b"copied!", &recipients).unwrap();
-        crate::remote::store::write_secret(&store, "prod/API_KEY", &ct).unwrap();
+        crate::remote::store::write_secret(&store, "prod/API_KEY", &ct, &recipients, None).unwrap();
 
         let ctx = Context {
             data_dir,

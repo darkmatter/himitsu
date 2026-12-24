@@ -3161,6 +3161,1243 @@ fn test_check_offline_skips_fetch() {
         .stdout(predicate::str::contains("myorg/offline"));
 }
 
+// ============ diverged store tests ============
+
+/// One machine: its own config, age key and checkout of `acme/vault`.
+struct Machine(TempDir);
+
+impl Machine {
+    /// Register the store at `bare`. `pull.rebase` is on because it changes what
+    /// plain `git pull` does, and himitsu must keep local edits either way.
+    fn new(bare: &TempDir) -> Self {
+        let machine = Self(TempDir::new().unwrap());
+        std::fs::write(
+            machine.0.path().join("gitconfig"),
+            "[user]\n\tname = Test\n\temail = test@example.com\n\
+             [init]\n\tdefaultBranch = main\n[pull]\n\trebase = true\n\
+             [protocol \"file\"]\n\tallow = always\n",
+        )
+        .unwrap();
+        machine.register(bare).success();
+        machine
+    }
+
+    fn register(&self, bare: &TempDir) -> assert_cmd::assert::Assert {
+        let url = bare.path().to_string_lossy();
+        self.run(&["init", "--name", "acme/vault", "--url", &url])
+    }
+
+    fn run(&self, args: &[&str]) -> assert_cmd::assert::Assert {
+        himitsu()
+            .env("HIMITSU_CONFIG", self.0.path().join("config.yaml"))
+            .env("GIT_CONFIG_GLOBAL", self.0.path().join("gitconfig"))
+            .args(args)
+            .assert()
+    }
+
+    fn assert_reads(&self, path: &str, value: &'static str) {
+        self.run(&["read", path]).success().stdout(value);
+    }
+
+    fn store(&self) -> PathBuf {
+        self.0.path().join("state/stores/acme/vault")
+    }
+
+    fn git(&self, args: &[&str]) {
+        self.run(&[&["git"], args].concat()).success();
+    }
+
+    #[cfg(unix)]
+    fn add_hook(&self, name: &str, command: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let hook = self.store().join(".git/hooks").join(name);
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, format!("#!/bin/sh\n{command}\n")).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// The encrypted value of `path` as this checkout has it.
+    fn ciphertext(&self, path: &str) -> String {
+        let file = self.store().join(format!(".himitsu/secrets/{path}.yaml"));
+        let envelope = std::fs::read_to_string(file).unwrap();
+        let value = envelope.lines().find_map(|l| l.strip_prefix("value: "));
+        value.unwrap().to_string()
+    }
+
+    fn public_key(&self) -> String {
+        let key = std::fs::read_to_string(self.0.path().join("share/key.pub")).unwrap();
+        key.trim().to_string()
+    }
+
+    /// Give both machines of [`two_machines`] another recipients folder.
+    fn add_recipients_folder(&self, folder: &str) {
+        let himitsu = self.store().join(".himitsu");
+        std::fs::create_dir(himitsu.join(folder)).unwrap();
+        for name in ["self.pub", "other.pub"] {
+            let from = himitsu.join("recipients").join(name);
+            std::fs::copy(from, himitsu.join(folder).join(name)).unwrap();
+        }
+    }
+
+    /// Make the store's copy of `path` look as earlier versions wrote it: with the
+    /// keys in the default folder, whoever can read it.
+    fn age_envelope(&self, path: &str) {
+        let himitsu = self.store().join(".himitsu");
+        let file = himitsu.join(format!("secrets/{path}.yaml"));
+        let mut envelope: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let meta = envelope["himitsu"].as_mapping_mut().unwrap();
+        meta.remove("version");
+        meta.remove("project_recipients_path");
+        let mut keys: Vec<_> = std::fs::read_dir(himitsu.join("recipients"))
+            .unwrap()
+            .map(|key| std::fs::read_to_string(key.unwrap().path()).unwrap())
+            .map(|key| BTreeMap::from([("recipient", key.trim().to_string())]))
+            .collect();
+        keys.sort();
+        meta.insert("age".into(), serde_yaml::to_value(keys).unwrap());
+        std::fs::write(file, serde_yaml::to_string(&envelope).unwrap()).unwrap();
+    }
+
+    /// Make the store use `folder` instead of the default one.
+    fn use_recipients_folder(&self, folder: &str) {
+        std::fs::write(
+            self.store().join(".himitsu/config.yaml"),
+            format!("recipients_path: .himitsu/{folder}\n"),
+        )
+        .unwrap();
+    }
+}
+
+/// Two machines sharing one remote: both recipients, both up to date, with
+/// `prod/API_KEY` set to `old`.
+fn two_machines() -> (TempDir, Machine, Machine) {
+    let bare = TempDir::new().unwrap();
+    git_in(bare.path(), &["init", "--bare", "-b", "main"]);
+    let mac = Machine::new(&bare);
+    mac.run(&["set", "prod/API_KEY", "old"]).success();
+    let other = Machine::new(&bare);
+    other.run(&["join", "--name", "other"]).success();
+    mac.run(&["sync"]).success();
+    mac.run(&["rekey"]).success();
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "old");
+    (bare, mac, other)
+}
+
+/// A project on the store of [`two_machines`] that lists both of them, but not
+/// `outsider`, who can read the rest of the store.
+struct Team {
+    project: TempDir,
+    outsider: Machine,
+}
+
+impl Team {
+    fn new(bare: &TempDir, mac: &Machine, other: &Machine) -> Self {
+        let outsider = Machine::new(bare);
+        let key = outsider.public_key();
+        mac.add_recipients_folder("team");
+        mac.run(&["recipient", "add", "outsider", "--age-key", &key])
+            .success();
+        mac.run(&["rekey"]).success();
+        other.run(&["sync"]).success();
+
+        let project = TempDir::new().unwrap();
+        git_in(project.path(), &["init"]);
+        std::fs::write(
+            project.path().join("himitsu.yaml"),
+            "default_store: acme/vault\nrecipients_path: .himitsu/team\n",
+        )
+        .unwrap();
+        Self { project, outsider }
+    }
+
+    /// Run himitsu on `machine`, for this project.
+    fn run(&self, machine: &Machine, args: &[&str]) {
+        let project = format!("--project={}", self.project.path().display());
+        machine.run(&[&[&project[..]], args].concat()).success();
+    }
+
+    /// Give a secret of the store to this project, with a new value.
+    fn take(&self, machine: &Machine, path: &str, value: &str) {
+        self.run(machine, &["rekey", "--force", path]);
+        self.run(machine, &["set", path, value]);
+    }
+
+    fn assert_private(&self, path: &str) {
+        self.outsider.run(&["sync"]).success();
+        self.outsider.run(&["read", path]).failure();
+    }
+}
+
+fn git_in(dir: &Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn sync_keeps_edits_made_before_pulling_a_rekey() {
+    let (bare, mac, other) = two_machines();
+    let laptop = Machine::new(&bare);
+
+    // A rekey for a new recipient rewrites every secret on the remote.
+    let key = laptop.public_key();
+    other
+        .run(&["recipient", "add", "laptop", "--age-key", &key])
+        .success();
+    other.run(&["rekey"]).success();
+
+    mac.run(&["set", "prod/API_KEY", "new"]).success();
+    mac.run(&["set", "prod/ADDED", "added"]).success();
+    mac.run(&["sync"]).success();
+
+    // Both edits reached the remote, readable by the recipient added meanwhile.
+    laptop.run(&["sync"]).success();
+    for machine in [&mac, &laptop] {
+        machine.assert_reads("prod/API_KEY", "new");
+        machine.assert_reads("prod/ADDED", "added");
+    }
+}
+
+#[test]
+fn sync_does_not_publish_edits_to_a_removed_recipient() {
+    let (bare, mac, other) = two_machines();
+    let key = Machine::new(&bare).public_key();
+    other
+        .run(&["recipient", "add", "retired", "--age-key", &key])
+        .success();
+    other.run(&["rekey"]).success();
+    mac.run(&["sync"]).success();
+    other.run(&["recipient", "rm", "retired"]).success();
+    other.run(&["rekey"]).success();
+
+    // This checkout still lists the retired key, so it can decrypt this blob.
+    mac.run(&["set", "prod/API_KEY", "new"]).success();
+    let readable = git_in(
+        &mac.store(),
+        &["rev-parse", "HEAD:.himitsu/secrets/prod/API_KEY.yaml"],
+    );
+    let readable = String::from_utf8(readable.stdout).unwrap();
+    mac.run(&["sync"]).success();
+
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "new");
+    let on_remote = git_in(bare.path(), &["cat-file", "-e", readable.trim()]);
+    assert!(
+        !on_remote.status.success(),
+        "pushed a value the removed recipient can decrypt"
+    );
+}
+
+#[test]
+fn sync_leaves_out_values_written_for_a_recipient_removed_since() {
+    let (bare, mac, other) = two_machines();
+    let key = Machine::new(&bare).public_key();
+    mac.run(&["recipient", "add", "retired", "--age-key", &key])
+        .success();
+    other.run(&["sync"]).success();
+    // Nothing the first machine does from here on is pushed.
+    other.run(&["set", "prod/OTHER", "x"]).success();
+
+    mac.run(&["set", "prod/API_KEY", "before"]).success();
+    let before = mac.ciphertext("prod/API_KEY");
+    mac.run(&["recipient", "rm", "retired"]).success();
+    mac.run(&["set", "prod/API_KEY", "after"]).success();
+    mac.run(&["sync"]).success();
+
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "after");
+    let file = other.store().join(".himitsu/secrets/prod/API_KEY.yaml");
+    assert!(
+        !std::fs::read_to_string(file).unwrap().contains(&before),
+        "the history has a value the removed recipient can decrypt"
+    );
+}
+
+#[test]
+fn sync_encrypts_for_the_recipients_folder_it_pulled() {
+    let (bare, mac, other) = two_machines();
+    let retired = Machine::new(&bare);
+    let key = retired.public_key();
+    other
+        .run(&["recipient", "add", "retired", "--age-key", &key])
+        .success();
+    other.run(&["rekey"]).success();
+    mac.run(&["sync"]).success();
+
+    // The team moves to a new folder without the retired key. The old folder
+    // stays behind and still lists it.
+    other.add_recipients_folder("team");
+    other.use_recipients_folder("team");
+    other.run(&["rekey", "--force"]).success();
+
+    mac.run(&["set", "prod/API_KEY", "new"]).success();
+    mac.run(&["sync"]).success();
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "new");
+    retired.run(&["sync"]).success();
+    retired.run(&["read", "prod/API_KEY"]).failure();
+}
+
+#[test]
+fn a_project_secret_stays_with_the_project_when_the_store_changes_folders() {
+    let (bare, mac, other) = two_machines();
+    let team = Team::new(&bare, &mac, &other);
+    team.run(&mac, &["set", "prod/TEAM", "old"]);
+
+    // The new folder lists the same people as the old one.
+    let himitsu = mac.store().join(".himitsu");
+    std::fs::rename(himitsu.join("recipients"), himitsu.join("all")).unwrap();
+    mac.use_recipients_folder("all");
+    for command in [&["sync", "--rekey"][..], &["set", "prod/TEAM", "new"]] {
+        mac.run(command).success();
+        team.assert_private("prod/TEAM");
+    }
+    team.run(&mac, &["set", "prod/TEAM2", "new"]);
+    team.assert_private("prod/TEAM2");
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/TEAM", "new");
+}
+
+#[test]
+fn set_does_not_move_a_secret_to_another_project() {
+    let (bare, mac, other) = two_machines();
+    let team = Team::new(&bare, &mac, &other);
+    let project = format!("--project={}", team.project.path().display());
+    let refuses = |path: &str| {
+        mac.run(&[&project, "set", path, "new"])
+            .failure()
+            .stderr(predicate::str::contains("rekey --force"));
+        mac.assert_reads(path, "old");
+    };
+    refuses("prod/API_KEY");
+
+    team.run(&mac, &["set", "prod/TEAM", "old"]);
+    let config = team.project.path().join("himitsu.yaml");
+    let ops = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(config, ops.replace("team", "ops")).unwrap();
+    mac.add_recipients_folder("ops");
+    refuses("prod/TEAM");
+}
+
+#[test]
+fn rekey_fails_for_a_project_that_lists_nobody() {
+    let (bare, mac, other) = two_machines();
+    let team = Team::new(&bare, &mac, &other);
+    team.run(&mac, &["set", "prod/TEAM", "x"]);
+    std::fs::remove_dir_all(mac.store().join(".himitsu/team")).unwrap();
+    for command in [&["rekey"][..], &["sync", "--rekey"]] {
+        mac.run(command)
+            .failure()
+            .stderr(predicate::str::contains("prod/TEAM"));
+    }
+
+    // A `.age` file does not record who can read it.
+    std::fs::write(mac.store().join(".himitsu/secrets/prod/OLD.age"), "x").unwrap();
+    std::fs::remove_dir_all(mac.store().join(".himitsu/recipients")).unwrap();
+    mac.run(&["rekey", "prod/OLD"])
+        .failure()
+        .stderr(predicate::str::contains("prod/OLD"));
+}
+
+#[test]
+fn sync_does_not_open_a_project_secret_to_the_whole_store() {
+    let (bare, mac, other) = two_machines();
+    let team = Team::new(&bare, &mac, &other);
+    other.run(&["set", "prod/OTHER", "x"]).success();
+    team.take(&mac, "prod/API_KEY", "new");
+    mac.run(&["sync"]).success();
+
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "new");
+    team.assert_private("prod/API_KEY");
+}
+
+#[test]
+fn sync_keeps_a_secret_that_either_machine_gave_to_a_project() {
+    let (bare, mac, other) = two_machines();
+    let team = Team::new(&bare, &mac, &other);
+    mac.run(&["set", "prod/MINE", "old"]).success();
+    other.run(&["sync"]).success();
+
+    // Each machine takes one secret from the store and changes the other one.
+    team.run(&other, &["rekey", "--force", "prod/API_KEY"]);
+    other.run(&["set", "prod/MINE", "new"]).success();
+    team.run(&mac, &["rekey", "--force", "prod/MINE"]);
+    mac.run(&["set", "prod/API_KEY", "new"]).success();
+    mac.run(&["sync"]).success();
+
+    other.run(&["sync"]).success();
+    for path in ["prod/API_KEY", "prod/MINE"] {
+        for machine in [&mac, &other] {
+            machine.assert_reads(path, "new");
+        }
+        team.assert_private(path);
+    }
+}
+
+#[test]
+fn a_project_secret_stays_with_the_project_when_it_is_encrypted_again() {
+    let (bare, mac, other) = two_machines();
+    let team = Team::new(&bare, &mac, &other);
+    team.run(&mac, &["set", "prod/TEAM", "team"]);
+    for command in [
+        &["sync", "--rekey"][..],
+        &["rekey"],
+        &["tag", "prod/TEAM", "add", "pci"],
+        &["set", "prod/TEAM", "team"],
+    ] {
+        mac.run(command).success();
+        team.assert_private("prod/TEAM");
+    }
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/TEAM", "team");
+}
+
+#[test]
+fn sync_prefers_a_side_only_where_both_made_a_change() {
+    let (bare, mac, other) = two_machines();
+    let team = Team::new(&bare, &mac, &other);
+    mac.add_recipients_folder("ops");
+    mac.run(&["sync"]).success();
+    other.run(&["sync"]).success();
+
+    // Each gives the secret to another project, and only one changes its value.
+    team.run(&other, &["rekey", "--force", "prod/API_KEY"]);
+    let config = team.project.path().join("himitsu.yaml");
+    let ops = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(config, ops.replace("team", "ops")).unwrap();
+    team.take(&mac, "prod/API_KEY", "new");
+    mac.run(&["sync"])
+        .failure()
+        .stderr(predicate::str::contains("prod/API_KEY (who can read it)"));
+
+    mac.run(&["sync", "--prefer", "remote"]).success();
+    mac.assert_reads("prod/API_KEY", "new");
+    let file = mac.store().join(".himitsu/secrets/prod/API_KEY.yaml");
+    assert!(
+        std::fs::read_to_string(file)
+            .unwrap()
+            .contains(".himitsu/team")
+    );
+}
+
+#[test]
+fn sync_does_not_drop_a_project_that_it_cannot_encrypt_for() {
+    let (bare, mac, other) = two_machines();
+    let team = Team::new(&bare, &mac, &other);
+    // The remote's new value is not for this machine.
+    other.run(&["recipient", "rm", "self"]).success();
+    other.run(&["set", "prod/API_KEY", "theirs"]).success();
+    team.run(&mac, &["rekey", "--force", "prod/API_KEY"]);
+
+    mac.run(&["sync", "--prefer", "remote"])
+        .failure()
+        .stderr(predicate::str::contains("prod/API_KEY"));
+    mac.run(&["sync", "--prefer", "local"]).success();
+    mac.assert_reads("prod/API_KEY", "old");
+    team.assert_private("prod/API_KEY");
+}
+
+#[test]
+fn sync_asks_who_an_edit_from_an_earlier_version_is_for() {
+    let (bare, mac, other) = two_machines();
+    let team = Team::new(&bare, &mac, &other);
+    other.run(&["set", "prod/OTHER", "x"]).success();
+    team.take(&mac, "prod/API_KEY", "new");
+    mac.age_envelope("prod/API_KEY");
+    mac.run(&["sync"])
+        .failure()
+        .stderr(predicate::str::contains("prod/API_KEY").and(predicate::str::contains("--force")));
+    mac.assert_reads("prod/API_KEY", "new");
+
+    team.run(&mac, &["rekey", "--force", "prod/API_KEY"]);
+    mac.run(&["sync"]).success();
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "new");
+    team.assert_private("prod/API_KEY");
+}
+
+#[test]
+fn sync_asks_whom_a_secret_is_for_if_an_earlier_version_changed_it_meanwhile() {
+    let (bare, mac, other) = two_machines();
+    let team = Team::new(&bare, &mac, &other);
+    other
+        .run(&["set", "prod/API_KEY", "theirs", "--no-push"])
+        .success();
+    other.age_envelope("prod/API_KEY");
+    other.run(&["sync"]).success();
+    team.run(&mac, &["rekey", "--force", "prod/API_KEY"]);
+
+    mac.run(&["sync"])
+        .failure()
+        .stderr(predicate::str::contains("prod/API_KEY (who can read it)"));
+    mac.run(&["sync", "--prefer", "local"]).success();
+    mac.assert_reads("prod/API_KEY", "theirs");
+    team.assert_private("prod/API_KEY");
+}
+
+#[test]
+fn sync_asks_about_a_secret_that_was_deleted_and_given_to_a_project() {
+    let (bare, mac, other) = two_machines();
+    let team = Team::new(&bare, &mac, &other);
+    let delete = |machine: &Machine| {
+        let file = machine.store().join(".himitsu/secrets/prod/API_KEY.yaml");
+        std::fs::remove_file(file).unwrap();
+    };
+    let asks = || {
+        mac.run(&["sync"])
+            .failure()
+            .stderr(predicate::str::contains("prod/API_KEY"));
+    };
+    delete(&other);
+    other.run(&["sync"]).success();
+    team.run(&mac, &["rekey", "--force", "prod/API_KEY"]);
+    asks();
+    mac.run(&["sync", "--prefer", "local"]).success();
+    team.assert_private("prod/API_KEY");
+
+    // The other way round, and back to the store.
+    other.run(&["sync"]).success();
+    other.run(&["rekey", "--force", "prod/API_KEY"]).success();
+    other.run(&["sync"]).success();
+    delete(&mac);
+    asks();
+    mac.run(&["sync", "--prefer", "remote"]).success();
+    mac.assert_reads("prod/API_KEY", "old");
+}
+
+#[test]
+fn rekey_shuts_out_a_recipient_removed_from_a_custom_folder() {
+    let (bare, mac, _other) = two_machines();
+    let retired = Machine::new(&bare);
+    // The store uses a folder of its own. The default one never had this key.
+    mac.add_recipients_folder("team");
+    mac.use_recipients_folder("team");
+    let listed = mac.store().join(".himitsu/team/retired.pub");
+    std::fs::write(&listed, retired.public_key()).unwrap();
+    mac.run(&["rekey", "--force"]).success();
+    retired.run(&["sync"]).success();
+    retired.assert_reads("prod/API_KEY", "old");
+
+    std::fs::remove_file(listed).unwrap();
+    mac.run(&["rekey"]).success();
+    retired.run(&["sync"]).success();
+    retired.run(&["read", "prod/API_KEY"]).failure();
+}
+
+#[test]
+fn a_qualified_reference_uses_the_folder_its_store_sets() {
+    let (bare, mac, _other) = two_machines();
+    let outsider = Machine::new(&bare);
+    mac.add_recipients_folder("team");
+    mac.use_recipients_folder("team");
+    let default = mac.store().join(".himitsu/recipients/outsider.pub");
+    std::fs::write(default, outsider.public_key()).unwrap();
+
+    mac.run(&["set", "github:acme/vault#prod/NEW", "new"])
+        .success();
+    mac.assert_reads("prod/NEW", "new");
+    outsider.run(&["sync"]).success();
+    outsider.run(&["read", "prod/NEW"]).failure();
+}
+
+#[test]
+fn sync_keeps_an_old_format_secret_deleted() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let (_bare, mac, other) = two_machines();
+    let secrets = mac.store().join(".himitsu/secrets/prod");
+    let value = mac.ciphertext("prod/API_KEY");
+    let value = value.strip_prefix("ENC[age,").unwrap();
+    let value = STANDARD.decode(value.strip_suffix(']').unwrap()).unwrap();
+    std::fs::write(secrets.join("OLD.age"), value).unwrap();
+    mac.run(&["sync"]).success();
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/OLD", "old");
+
+    // A rekey turns the file into `OLD.yaml` while the other machine deletes it.
+    other.run(&["rekey", "--force"]).success();
+    std::fs::remove_file(secrets.join("OLD.age")).unwrap();
+    mac.run(&["sync"]).success();
+
+    other.run(&["sync"]).success();
+    for machine in [&mac, &other] {
+        machine.run(&["read", "prod/OLD"]).failure();
+        machine.assert_reads("prod/API_KEY", "old");
+    }
+}
+
+#[test]
+#[allow(deprecated)]
+fn sync_tells_a_rekey_of_an_old_envelope_from_an_edit() {
+    let (_bare, mac, other) = two_machines();
+    let envelope = proto::SecretEnvelope {
+        version: 1,
+        environment: "prod".into(),
+        ciphertext: proto::SecretValue {
+            data: b"old".to_vec(),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        ..Default::default()
+    };
+    let file = mac.store().join(".himitsu/secrets/prod/OLD.age");
+    std::fs::write(file, envelope.encode_to_vec()).unwrap();
+    mac.run(&["sync"]).success();
+    other.run(&["sync"]).success();
+
+    other.run(&["rekey", "--force"]).success();
+    mac.run(&["set", "prod/OLD", "new"]).success();
+    mac.run(&["sync"]).success();
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/OLD", "new");
+}
+
+#[test]
+fn sync_can_be_settled_by_a_machine_that_has_no_access_yet() {
+    let (bare, mac, _other) = two_machines();
+    let laptop = Machine::new(&bare);
+    mac.run(&["set", "prod/API_KEY", "theirs"]).success();
+    // Neither of these gets through: the remote has moved on.
+    laptop.run(&["join", "--name", "laptop"]).success();
+    laptop.run(&["set", "prod/API_KEY", "mine"]).success();
+
+    // It can read neither the value it replaced nor the remote's.
+    laptop
+        .run(&["sync"])
+        .failure()
+        .stderr(predicate::str::contains("--prefer"));
+    laptop.run(&["sync", "--prefer", "remote"]).success();
+    laptop.run(&["read", "prod/API_KEY"]).failure();
+
+    // Its key has arrived, so another machine can let it in.
+    mac.run(&["sync"]).success();
+    mac.run(&["rekey"]).success();
+    laptop.run(&["sync"]).success();
+    laptop.assert_reads("prod/API_KEY", "theirs");
+}
+
+#[test]
+fn sync_stops_when_both_machines_changed_a_secret() {
+    let (_bare, mac, other) = two_machines();
+    other.run(&["set", "prod/API_KEY", "theirs"]).success();
+    mac.run(&["set", "prod/API_KEY", "mine"]).success();
+
+    mac.run(&["sync"])
+        .failure()
+        .stderr(predicate::str::contains("prod/API_KEY").and(predicate::str::contains("--prefer")));
+    mac.assert_reads("prod/API_KEY", "mine");
+
+    mac.run(&["sync", "--prefer", "local"]).success();
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "mine");
+
+    other.run(&["set", "prod/API_KEY", "theirs"]).success();
+    mac.run(&["set", "prod/API_KEY", "mine again"]).success();
+    mac.run(&["sync", "--prefer", "remote"]).success();
+    mac.assert_reads("prod/API_KEY", "theirs");
+}
+
+#[test]
+fn rejected_push_is_reported_until_sync_delivers_it() {
+    let (_bare, mac, other) = two_machines();
+    other.run(&["set", "prod/OTHER", "x"]).success();
+
+    mac.run(&["set", "prod/API_KEY", "new"]).success().stderr(
+        predicate::str::contains("not pushed").and(predicate::str::contains("himitsu sync")),
+    );
+    mac.run(&["check", "--offline"])
+        .success()
+        .stdout(predicate::str::contains("not pushed").and(predicate::str::contains("✓").not()));
+
+    mac.run(&["sync"]).success();
+    mac.run(&["check"])
+        .success()
+        .stdout(predicate::str::contains("up to date"));
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "new");
+}
+
+#[test]
+fn sync_pushes_commits_that_never_left_this_machine() {
+    let (_bare, mac, other) = two_machines();
+    mac.run(&["set", "prod/API_KEY", "new", "--no-push"])
+        .success();
+    mac.run(&["sync"]).success();
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "new");
+}
+
+#[test]
+fn sync_delivers_to_origin_whatever_plain_git_push_is_set_to() {
+    let (_bare, mac, other) = two_machines();
+    let fork = TempDir::new().unwrap();
+    git_in(fork.path(), &["init", "--bare", "-b", "main"]);
+    let url = fork.path().to_string_lossy();
+    mac.git(&["remote", "add", "fork", &url]);
+    mac.git(&["config", "remote.pushDefault", "fork"]);
+
+    mac.run(&["set", "prod/API_KEY", "new", "--no-push"])
+        .success();
+    mac.run(&["sync"]).success();
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "new");
+}
+
+#[test]
+fn sync_pulls_the_fix_for_a_broken_store_config() {
+    let (_bare, mac, other) = two_machines();
+    let config = other.store().join(".himitsu/config.yaml");
+    std::fs::write(&config, "recipients_path: [\n").unwrap();
+    other.run(&["sync"]).success();
+    mac.run(&["sync"]).success();
+    // Who a new value is for cannot be told, but the old one can still be read.
+    mac.run(&["set", "prod/API_KEY", "new"]).failure();
+    mac.assert_reads("prod/API_KEY", "old");
+
+    std::fs::remove_file(&config).unwrap();
+    other.run(&["set", "prod/OTHER", "y"]).success();
+    mac.run(&["sync"]).success();
+    mac.assert_reads("prod/OTHER", "y");
+}
+
+#[test]
+fn sync_of_one_store_leaves_the_others_alone() {
+    let (_bare, mac, other) = two_machines();
+    let second = TempDir::new().unwrap();
+    git_in(second.path(), &["init", "--bare", "-b", "main"]);
+    let url = second.path().to_string_lossy();
+    mac.run(&["init", "--name", "acme/second", "--url", &url])
+        .success();
+    for store in ["acme/vault", "acme/second"] {
+        let set = ["-r", store, "set", "prod/API_KEY", "new", "--no-push"];
+        mac.run(&set).success();
+    }
+
+    // This is how the GitHub Action names its `remote`.
+    mac.run(&["-r", "acme/vault", "sync"])
+        .success()
+        .stdout(predicate::str::contains("acme/second").not());
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "new");
+    let pushed = git_in(second.path(), &["log", "--all", "--format=%s"]);
+    let pushed = String::from_utf8(pushed.stdout).unwrap();
+    assert!(!pushed.contains("set prod/API_KEY"), "pushed: {pushed}");
+}
+
+#[test]
+fn sync_of_a_store_that_is_not_here_fails() {
+    let (_bare, mac, _other) = two_machines();
+    mac.run(&["sync", "acme/missing"])
+        .failure()
+        .stderr(predicate::str::contains("acme/missing"));
+}
+
+#[test]
+fn sync_of_two_different_stores_fails() {
+    let (_bare, mac, _other) = two_machines();
+    let second = TempDir::new().unwrap();
+    git_in(second.path(), &["init", "--bare", "-b", "main"]);
+    let url = second.path().to_string_lossy();
+    mac.run(&["init", "--name", "acme/second", "--url", &url])
+        .success();
+    mac.run(&["-r", "acme/second", "sync", "acme/vault"])
+        .failure()
+        .stderr(predicate::str::contains("acme/vault"));
+    let path = mac.store();
+    for select in [["-r", "acme/vault"], ["--store", path.to_str().unwrap()]] {
+        let synced = mac.run(&[&select[..], &["sync", "acme/vault"]].concat());
+        synced.success();
+        let synced = mac.run(&[&select[..], &["sync"]].concat());
+        synced.success().stdout("acme/vault: pulled\n");
+    }
+}
+
+#[test]
+fn sync_does_not_bring_back_a_branch_deleted_on_origin() {
+    let (bare, mac, other) = two_machines();
+    other.run(&["set", "prod/OTHER", "x"]).success();
+    mac.git(&["fetch"]);
+    mac.run(&["set", "prod/API_KEY", "new"]).success();
+    git_in(bare.path(), &["branch", "-m", "main", "trunk"]);
+
+    let refuses = |branches: &[u8]| {
+        mac.run(&["sync"])
+            .failure()
+            .stderr(predicate::str::contains(
+                "no longer has a branch named main",
+            ));
+        let left = git_in(bare.path(), &["branch", "--format=%(refname:short)"]);
+        assert_eq!(left.stdout, branches);
+        mac.assert_reads("prod/API_KEY", "new");
+    };
+    refuses(b"trunk\n");
+    git_in(bare.path(), &["update-ref", "-d", "refs/heads/trunk"]);
+    refuses(b"");
+}
+
+#[test]
+fn sync_does_not_take_a_tag_for_the_branch_on_origin() {
+    let (_bare, mac, other) = two_machines();
+    mac.run(&["set", "prod/DRAFT", "x", "--no-push"]).success();
+    mac.git(&["tag", "origin/main"]);
+    mac.git(&["reset", "--hard", "refs/remotes/origin/main"]);
+
+    other.run(&["set", "prod/OTHER", "x"]).success();
+    mac.run(&["set", "prod/API_KEY", "new"]).success();
+    mac.run(&["sync"]).success();
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "new");
+    other.run(&["read", "prod/DRAFT"]).failure();
+}
+
+#[test]
+fn sync_of_an_empty_store_path_does_not_sync_every_store() {
+    let (bare, mac, _other) = two_machines();
+    mac.run(&["set", "prod/NEW", "x", "--no-push"]).success();
+    mac.run(&["--store", "", "sync"]).failure();
+    let log = git_in(bare.path(), &["log", "--format=%s", "main"]);
+    assert!(!String::from_utf8(log.stdout).unwrap().contains("prod/NEW"));
+}
+
+#[test]
+fn sync_takes_commits_only_from_origin() {
+    let (bare, mac, _other) = two_machines();
+    let config = mac.0.path().join("config.yaml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("auto_pull: false", "auto_pull: true")).unwrap();
+
+    // The branch follows a fork that has a commit of its own.
+    let fork = TempDir::new().unwrap();
+    git_in(fork.path(), &["init", "--bare", "-b", "main"]);
+    mac.git(&["remote", "add", "fork", &fork.path().to_string_lossy()]);
+    mac.run(&["set", "prod/FORK", "x", "--no-push"]).success();
+    mac.git(&["push", "--set-upstream", "fork", "HEAD:main"]);
+    mac.git(&["reset", "--hard", "origin/main"]);
+
+    mac.run(&["--remote", "acme/vault", "sync"]).success();
+    let log = git_in(bare.path(), &["log", "--format=%s", "main"]);
+    assert!(!String::from_utf8(log.stdout).unwrap().contains("FORK"));
+}
+
+#[test]
+fn sync_leaves_repos_that_are_not_stores_alone() {
+    let (_bare, mac, _other) = two_machines();
+    let code = TempDir::new().unwrap();
+    let folder = code.path().join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    git_in(code.path(), &["init"]);
+    // A project can have its config where a store has one.
+    std::fs::create_dir(code.path().join(".himitsu")).unwrap();
+    let config = "default_store: acme/vault\nrecipients_path: team\n";
+    std::fs::write(code.path().join(".himitsu/config.yaml"), config).unwrap();
+    std::fs::create_dir(code.path().join("team")).unwrap();
+    std::fs::write(code.path().join("draft"), "x").unwrap();
+    git_in(code.path(), &["add", "draft"]);
+
+    for path in [code.path(), &folder] {
+        mac.run(&["--store", &path.to_string_lossy(), "sync"])
+            .failure()
+            .stderr(predicate::str::contains("not a checkout of a store"));
+        let staged = git_in(code.path(), &["diff", "--cached", "--name-only"]);
+        assert_eq!(staged.stdout, b"draft\n");
+    }
+}
+
+#[test]
+fn sync_does_not_bring_back_commits_that_origin_drops_meanwhile() {
+    let (bare, mac, _other) = two_machines();
+    mac.run(&["set", "prod/GONE", "x"]).success();
+    mac.run(&["set", "prod/API_KEY", "new", "--no-push"])
+        .success();
+    // Origin drops the first of them right after it was asked what it has.
+    let before = git_in(bare.path(), &["rev-parse", "main~1"]).stdout;
+    let script = mac.0.path().join("upload-pack");
+    let drop = "update-ref refs/heads/main";
+    let before = String::from_utf8(before).unwrap();
+    let text = format!("git upload-pack \"$@\"\ngit -C \"$1\" {drop} {before}");
+    std::fs::write(&script, text).unwrap();
+    let script = format!("sh {}", script.display());
+    mac.git(&["config", "remote.origin.uploadpack", &script]);
+
+    mac.run(&["sync"]).failure();
+    let log = git_in(bare.path(), &["log", "--format=%s", "main"]);
+    assert!(!String::from_utf8(log.stdout).unwrap().contains("GONE"));
+}
+
+#[test]
+fn sync_carries_over_recipients_outside_the_himitsu_folder() {
+    let (_bare, mac, other) = two_machines();
+    let (store, team) = (mac.store(), mac.store().join("team"));
+    std::fs::rename(store.join(".himitsu/recipients"), &team).unwrap();
+    std::fs::write(
+        store.join(".himitsu/config.yaml"),
+        "recipients_path: team\n",
+    )
+    .unwrap();
+    mac.run(&["sync"]).success();
+    other.run(&["sync"]).success();
+    assert!(other.store().join("team/self.pub").exists());
+
+    other.run(&["set", "prod/OTHER", "x"]).success();
+    let key = other.public_key();
+    let add = ["recipient", "add", "bob", "--age-key", &key];
+    mac.run(&[&add[..], &["--description", "Bob"]].concat())
+        .success()
+        .stderr(predicate::str::contains("not pushed"));
+    mac.run(&["sync"]).success();
+    other.run(&["sync"]).success();
+    for file in ["bob.pub", "bob.yaml"] {
+        assert!(other.store().join("team").join(file).exists(), "{file}");
+    }
+}
+
+#[test]
+fn sync_does_not_bring_back_commits_that_origin_dropped() {
+    let (bare, mac, other) = two_machines();
+    mac.run(&["set", "prod/GONE", "x"]).success();
+    other.run(&["sync"]).success();
+    git_in(bare.path(), &["update-ref", "refs/heads/main", "main~1"]);
+    other
+        .run(&["sync"])
+        .failure()
+        .stderr(predicate::str::contains("no longer has 1 commit"));
+
+    // Also when origin has moved on without them.
+    mac.git(&["fetch"]);
+    mac.git(&["reset", "--hard", "origin/main"]);
+    mac.run(&["set", "prod/API_KEY", "new"]).success();
+    other.run(&["sync"]).failure();
+    other.git(&["reset", "--hard", "origin/main"]);
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "new");
+}
+
+/// A change that himitsu does not make itself, to a file in the store.
+#[cfg(unix)]
+fn assert_sync_refuses(change: impl Fn(&Path)) {
+    let (_bare, mac, other) = two_machines();
+    other.run(&["set", "prod/OTHER", "x"]).success();
+    change(&mac.store().join(".himitsu"));
+    mac.git(&["add", "-A"]);
+    mac.git(&["commit", "-m", "by hand"]);
+    mac.run(&["sync"])
+        .failure()
+        .stderr(predicate::str::contains("with git first"));
+    let subject = git_in(&mac.store(), &["log", "-1", "--format=%s"]);
+    assert_eq!(subject.stdout, b"by hand\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_refuses_a_change_of_mode_or_type() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    assert_sync_refuses(|store| {
+        let key = store.join("recipients/self.pub");
+        std::fs::set_permissions(key, std::fs::Permissions::from_mode(0o755)).unwrap();
+    });
+    assert_sync_refuses(|store| {
+        let recipients = store.join("recipients");
+        std::fs::rename(recipients.join("self.pub"), store.join("self.pub")).unwrap();
+        symlink("../self.pub", recipients.join("self.pub")).unwrap();
+    });
+}
+
+// macOS has no file names that are not UTF-8.
+#[cfg(target_os = "linux")]
+#[test]
+fn sync_refuses_a_file_name_that_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    assert_sync_refuses(|store| {
+        let name = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+        std::fs::write(store.join(name), "note").unwrap();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_does_not_follow_a_link_from_the_remote() {
+    let (_bare, mac, other) = two_machines();
+    let outside = TempDir::new().unwrap();
+    let file = outside.path().join("API_KEY.yaml");
+    let folder = other.store().join(".himitsu/secrets/prod");
+    std::fs::copy(folder.join("API_KEY.yaml"), &file).unwrap();
+    let before = std::fs::read(&file).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &folder).unwrap();
+    other.run(&["sync"]).success();
+
+    mac.run(&["set", "prod/API_KEY", "new"]).success();
+    mac.run(&["sync", "--prefer", "local"])
+        .failure()
+        .stderr(predicate::str::contains("link"));
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    mac.assert_reads("prod/API_KEY", "new");
+}
+
+#[test]
+fn sync_keeps_a_new_secret_that_git_is_set_to_ignore() {
+    let (_bare, mac, other) = two_machines();
+    other.run(&["set", "prod/OTHER", "x"]).success();
+    mac.run(&["set", "env/TOKEN", "new"]).success();
+    std::fs::write(mac.store().join(".git/info/exclude"), "env/\n").unwrap();
+
+    mac.run(&["sync"]).success();
+    mac.assert_reads("env/TOKEN", "new");
+    other.run(&["sync"]).success();
+    other.assert_reads("env/TOKEN", "new");
+}
+
+#[test]
+#[allow(deprecated)]
+fn an_old_envelope_for_someone_else_is_not_read_as_its_ciphertext() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let (bare, mac, _other) = two_machines();
+    let value = mac.ciphertext("prod/API_KEY");
+    let value = value.strip_prefix("ENC[age,").unwrap();
+    let envelope = proto::SecretEnvelope {
+        version: 1,
+        ciphertext: STANDARD.decode(value.strip_suffix(']').unwrap()).unwrap(),
+        ..Default::default()
+    };
+    let file = mac.store().join(".himitsu/secrets/prod/OLD.age");
+    std::fs::write(file, envelope.encode_to_vec()).unwrap();
+    mac.run(&["sync"]).success();
+    mac.assert_reads("prod/OLD", "old");
+
+    let outsider = Machine::new(&bare);
+    outsider.run(&["read", "prod/OLD"]).failure();
+}
+
+/// Give the store a submodule at `path`, and publish a new version of it that
+/// only `mac` has. Returns the submodule's remote.
+fn submodule_that_moved_on(mac: &Machine, other: &Machine, path: &str) -> TempDir {
+    let shared = TempDir::new().unwrap();
+    git_in(shared.path(), &["init", "--bare", "-b", "main"]);
+    let work = TempDir::new().unwrap();
+    let url = shared.path().to_string_lossy();
+    git_in(work.path(), &["clone", &url, "."]);
+    let publish = |text: &str| {
+        std::fs::write(work.path().join("note"), text).unwrap();
+        git_in(work.path(), &["add", "-A"]);
+        let who = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+        git_in(work.path(), &[&who[..], &["commit", "-m", text]].concat());
+        git_in(work.path(), &["push", "origin", "HEAD:main"]);
+    };
+    publish("one");
+    mac.git(&["submodule", "add", &url, path]);
+    mac.run(&["sync"]).success();
+    other.run(&["sync"]).success();
+    other.git(&["submodule", "update", "--init"]);
+
+    publish("two");
+    mac.git(&["-C", path, "pull"]);
+    mac.run(&["sync"]).success();
+    shared
+}
+
+#[test]
+fn an_edit_in_a_submodule_that_is_behind_is_reported() {
+    let (_bare, mac, other) = two_machines();
+    let path = ".himitsu/secrets/shared";
+    let _shared = submodule_that_moved_on(&mac, &other, path);
+    other.git(&["pull", "--no-recurse-submodules"]);
+
+    other
+        .run(&["set", "shared/KEY", "new"])
+        .success()
+        .stderr(predicate::str::contains("submodule"));
+    for _ in 0..2 {
+        other
+            .run(&["sync"])
+            .failure()
+            .stderr(predicate::str::contains("submodule"));
+        other.assert_reads("shared/KEY", "new");
+    }
+
+    other.git(&["-C", path, "pull", "--rebase"]);
+    other.run(&["sync"]).success();
+    mac.run(&["sync"]).success();
+    mac.assert_reads("shared/KEY", "new");
+}
+
+#[test]
+fn an_edit_on_a_submodule_branch_without_an_upstream_is_reported() {
+    let (_bare, mac, other) = two_machines();
+    let path = ".himitsu/secrets/shared";
+    let _shared = submodule_that_moved_on(&mac, &other, path);
+    other.git(&["pull", "--no-recurse-submodules"]);
+    other.git(&["-C", path, "checkout", "-b", "mine"]);
+
+    other
+        .run(&["set", "shared/KEY", "new"])
+        .success()
+        .stderr(predicate::str::contains("submodule"));
+    other
+        .run(&["sync"])
+        .failure()
+        .stderr(predicate::str::contains("submodule"));
+}
+
+#[test]
+fn a_submodule_that_was_only_pushed_to_a_fork_holds_back_the_store() {
+    let (bare, mac, other) = two_machines();
+    let path = ".himitsu/secrets/shared";
+    let _shared = submodule_that_moved_on(&mac, &other, path);
+    let recorded = || git_in(bare.path(), &["rev-parse", &format!("main:{path}")]).stdout;
+    let before = recorded();
+
+    let fork = TempDir::new().unwrap();
+    git_in(fork.path(), &["init", "--bare", "-b", "main"]);
+    let url = fork.path().to_string_lossy();
+    mac.git(&["-C", path, "remote", "add", "fork", &url]);
+    mac.git(&["-C", path, "push", "--set-upstream", "fork", "HEAD:main"]);
+    for args in [&["set", "shared/KEY", "new"][..], &["check"]] {
+        mac.run(args);
+        assert_eq!(recorded(), before);
+    }
+    mac.run(&["sync"])
+        .failure()
+        .stderr(predicate::str::contains("submodule"));
+    assert_eq!(recorded(), before);
+
+    mac.git(&["-C", path, "push", "origin", "HEAD:main"]);
+    mac.run(&["sync"]).success();
+    assert_ne!(recorded(), before);
+}
+
+#[test]
+fn a_submodule_commit_on_no_branch_holds_back_the_store() {
+    let (bare, mac, other) = two_machines();
+    let path = ".himitsu/secrets/shared";
+    let _shared = submodule_that_moved_on(&mac, &other, path);
+    let recorded = || git_in(bare.path(), &["rev-parse", &format!("main:{path}")]).stdout;
+    let before = recorded();
+
+    mac.git(&["-C", path, "checkout", "--detach"]);
+    std::fs::write(mac.store().join(path).join("note"), "three").unwrap();
+    mac.git(&["-C", path, "commit", "-am", "three"]);
+    for args in [&["set", "prod/API_KEY", "new"][..], &["sync"]] {
+        mac.run(args).stderr(predicate::str::contains("not pushed"));
+        assert_eq!(recorded(), before);
+    }
+}
+
+#[test]
+fn a_submodule_that_could_not_be_updated_is_not_taken_back() {
+    let (bare, mac, other) = two_machines();
+    let shared = submodule_that_moved_on(&mac, &other, ".himitsu/shared");
+    let recorded = || {
+        let tree = git_in(bare.path(), &["rev-parse", "main:.himitsu/shared"]);
+        String::from_utf8(tree.stdout).unwrap()
+    };
+    let two = recorded();
+
+    // The store's remote is within reach, the submodule's is not.
+    other.git(&["fetch", "--no-recurse-submodules"]);
+    let away = shared.path().with_extension("away");
+    std::fs::rename(shared.path(), &away).unwrap();
+    other
+        .run(&["set", "prod/API_KEY", "new", "--no-push"])
+        .success();
+    other.run(&["sync"]).failure();
+    other.run(&["sync"]).failure();
+    other.git(&["add", "-A"]);
+    other.run(&["set", "prod/API_KEY", "newer"]).success();
+    assert_eq!(recorded(), two, "the submodule went back to an old commit");
+
+    std::fs::rename(&away, shared.path()).unwrap();
+    other.run(&["sync"]).success();
+    assert_eq!(recorded(), two);
+    let note = other.store().join(".himitsu/shared/note");
+    assert_eq!(std::fs::read_to_string(note).unwrap(), "two");
+    mac.run(&["sync"]).success();
+    mac.assert_reads("prod/API_KEY", "newer");
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_does_not_publish_what_a_hook_leaves_behind() {
+    let (bare, mac, other) = two_machines();
+    mac.add_hook("post-checkout", "echo x > build-output");
+    other.run(&["set", "prod/OTHER", "x"]).success();
+    mac.run(&["set", "prod/API_KEY", "new"]).success();
+    mac.run(&["sync"]).success();
+    let files = git_in(bare.path(), &["ls-tree", "-r", "--name-only", "main"]);
+    let files = String::from_utf8(files.stdout).unwrap();
+    assert!(files.contains("OTHER") && !files.contains("build-output"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_change_git_refuses_to_commit_is_reported() {
+    let (_bare, mac, _other) = two_machines();
+    mac.add_hook("pre-commit", "exit 1");
+
+    mac.run(&["set", "prod/API_KEY", "new"])
+        .success()
+        .stderr(predicate::str::contains("not committed"));
+    mac.run(&["sync"])
+        .failure()
+        .stderr(predicate::str::contains("not committed"));
+    mac.assert_reads("prod/API_KEY", "new");
+}
+
+#[test]
+fn sync_fails_when_the_rekey_it_was_asked_for_does() {
+    let (_bare, mac, other) = two_machines();
+    let key = mac.public_key();
+    other.run(&["recipient", "rm", "self"]).success();
+    other.run(&["rekey"]).success();
+    // Listed again, but not able to read anything until someone else rekeys.
+    other
+        .run(&["recipient", "add", "self", "--age-key", &key])
+        .success();
+    mac.run(&["sync"]).success();
+    mac.run(&["sync", "--rekey"]).failure();
+}
+
+#[test]
+fn registering_a_store_again_keeps_unpushed_commits() {
+    let (bare, mac, other) = two_machines();
+    other.run(&["set", "prod/OTHER", "x"]).success();
+    mac.run(&["set", "prod/API_KEY", "new"]).success();
+    mac.run(&["set", "prod/ADDED", "added"]).success();
+
+    mac.register(&bare)
+        .success()
+        .stderr(predicate::str::contains("himitsu sync"));
+    mac.run(&["remote", "add", "acme/vault"])
+        .failure()
+        .stderr(predicate::str::contains("himitsu sync"));
+
+    mac.assert_reads("prod/API_KEY", "new");
+    mac.assert_reads("prod/ADDED", "added");
+}
+
+/// himitsu turns a store folder that is not a git repo into one. The commit that
+/// does so holds every secret the folder had.
+#[test]
+fn registering_a_store_keeps_secrets_older_than_its_git_repo() {
+    let (bare, mac, _other) = two_machines();
+    mac.run(&["set", "prod/ADDED", "added", "--no-push"])
+        .success();
+    std::fs::remove_dir_all(mac.store().join(".git")).unwrap();
+    mac.run(&["git", "status"]).success();
+
+    let url = bare.path().to_string_lossy();
+    let add = ["remote", "add", "acme/vault", "--url", &url];
+    for command in [&add[..], &["sync"]] {
+        mac.run(command)
+            .failure()
+            .stderr(predicate::str::contains("not created from origin"));
+        mac.assert_reads("prod/ADDED", "added");
+    }
+}
+
 // ============ read / write tests ============
 
 #[test]

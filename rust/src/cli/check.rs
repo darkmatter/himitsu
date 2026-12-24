@@ -11,8 +11,8 @@ use crate::error::{HimitsuError, Result};
 /// Verify store checkouts are up to date with their remotes.
 ///
 /// Exits 0 when all checked stores are up to date; exits 1 when any store is
-/// behind its remote tracking branch.  Information about ahead commits and
-/// uncommitted changes is printed but does not affect the exit code.
+/// behind its remote tracking branch.  Unpushed commits and uncommitted
+/// changes are reported but do not affect the exit code.
 ///
 /// Examples:
 ///   himitsu check
@@ -70,18 +70,18 @@ pub fn run(args: CheckArgs, ctx: &Context) -> Result<()> {
                     any_behind = true;
                     println!(
                         "⚠ {slug}: {} commit(s) behind origin/{} — \
-                         run `himitsu git pull` then `himitsu generate`",
+                         run `himitsu sync` then `himitsu generate`",
                         status.behind, status.branch
                     );
-                } else {
-                    println!("✓ {slug}: up to date");
                 }
-
                 if status.ahead > 0 {
                     println!(
-                        "  info: {slug} is {} commit(s) ahead of origin/{}",
+                        "⚠ {slug}: {} commit(s) not pushed to origin/{} — run `himitsu sync`",
                         status.ahead, status.branch
                     );
+                }
+                if status.behind == 0 && status.ahead == 0 {
+                    println!("✓ {slug}: up to date");
                 }
                 if status.dirty {
                     println!("  info: {slug} has uncommitted changes");
@@ -172,7 +172,7 @@ fn check_store(slug: &str, store_path: &Path, offline: bool) -> Result<StoreStat
     };
 
     // Verify that the remote tracking branch exists
-    let remote_ref = format!("origin/{branch}");
+    let remote_ref = crate::git::origin_ref(&branch);
     let tracking_exists =
         crate::git::run(&["rev-parse", "--verify", &remote_ref], store_path).is_ok();
 

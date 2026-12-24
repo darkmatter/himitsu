@@ -23,14 +23,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - TUI new-secret form shows compact context hints on short terminals: existing paths matching the typed path, existing tags matching the typed tag with secret counts, per-step format guidance, and a step progress tracker
 
 ### Changed
-- Made `himitsu sync` pull-only by default; rekeying now requires `--rekey` and rewrites only recipient-drifted secrets, while `himitsu rekey --force` rewrites every matched secret
+- `himitsu sync` no longer rekeys by default. `--rekey` rewrites only recipient-drifted secrets, and `himitsu rekey --force` rewrites every matched secret
 - Made `himitsu sync` skip commit and push for a store whose pull fails, continuing with remaining stores instead
+- `himitsu sync` pushes every local commit the remote lacks, always to `origin`, and exits non-zero when a store could not be synced or the rekey it was asked for failed. It does not bring back a branch or commits that origin dropped
+- `himitsu sync` with `--remote`, `--project` or `--store` syncs only the store they select, as does the GitHub Action with its `remote` input. `himitsu sync org/repo` fails when that store is not checked out; it used to skip it
+- A secret stays with the recipients it was written for: the store's, or those of the project it was set in, if that sets a `recipients_path`. `set`, `rekey`, `sync`, `tag` and edits in the TUI used to encrypt it for the recipients in use where they ran, which opened a project's secret to the whole store. `himitsu rekey --force` still does that, and `himitsu --project set` refuses a secret that is for others. A project's `recipients_path` now wins over the store's own. Secrets from earlier versions do not record whom they are for: `himitsu rekey` treats them as before, while `himitsu sync --rekey` and the TUI's sync leave them to it
 
 ### Deprecated
 - Proto fields `SecretEntry.environment`, `SecretEnvelope.environment`, `StoreManifest.environments`: marked `[deprecated = true]`. Writing these fields is disabled. A follow-up release will replace them with `reserved`. Rollback to a pre-migration binary is NOT supported once secrets have been re-encrypted by the new binary.
 
 ### Fixed
 - `himitsu exec --tag <TAG> -- <cmd>` no longer needs a ref. The tags alone select the secrets, the same as `tag:<TAG>`.
+- `himitsu sync` and the TUI's sync keep local edits when both sides have new commits. They used to give up, or leave the store in a half-finished rebase. Secrets are now compared by value, so an edit made before pulling a rekey survives and is encrypted for the current recipients. A secret whose value, or the project it is for, changed on both sides stops the sync; `--prefer local` or `--prefer remote` settles it. So does an unpushed edit from an earlier version, which does not say whom the secret is for; `himitsu rekey --force <secret>` settles that.
+- `set`, `write`, `rekey` and every other mutation warn when their change could not be committed or pushed. `himitsu check` and the TUI header report commits that were not pushed instead of "up to date" and "synced".
+- When a pull could not update a submodule of the store, the next change no longer commits the submodule's old version. A change inside such a submodule is reported until the submodule is updated.
+- `himitsu remote add` and `himitsu init --name` no longer discard the unpushed commits of a store that is already checked out.
+- A secret records the recipients it was encrypted for. In a store with `recipients_path` set it recorded the keys in the default folder, so `himitsu rekey` could skip a secret that a removed recipient can still read. Run `himitsu rekey --force` once in such a store.
+- Recipients in a `recipients_path` outside `.himitsu/` are committed and pushed. They used to stay in the working tree, and nothing said so.
+- An edit in the TUI is not saved over a change that something else made to the secret in the meantime.
+- Reading a secret in an old protobuf envelope that your key cannot decrypt fails. It used to return the ciphertext as the value.
+- A store's own `recipients_path` also applies to qualified references such as `github:org/repo#prod/KEY`. If the store's config cannot be read, writing a secret fails; it used to encrypt it for the default folder.
 - `himitsu join` now reads `key.pub`, so joining a store no longer requires the private key to be on disk.
 - `himitsu exec` now correctly exits 1 when a selector matches no secrets.
 - All secret-path subcommands (`get`, `read`, `set`, `write`, `ls`, `rekey`, `exec`) now emit `himitsu __complete-paths --fuzzy` in generated shell completions; previously `exec` was explicitly excluded from fuzzy matching
