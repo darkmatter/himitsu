@@ -153,13 +153,23 @@ fn deliver(ctx: &Context) -> Result<()> {
         .map_err(|e| HimitsuError::NotPushed(format!("{e}\n  Run `himitsu sync` again.")))
 }
 
+/// Whether `ctx.store` is the checkout of a store.
+///
+/// `--store` takes any folder. That could be a repo with somebody's code, or a
+/// folder in one, and sync would commit and push what is in it. A project's repo
+/// can even have a `.himitsu` folder, for the project's config. A new store is
+/// still empty, but it is where himitsu keeps them.
+fn is_store(ctx: &Context) -> bool {
+    let recipients = store::recipients_dir_with_override(&ctx.store, None);
+    let has_contents = store::secrets_dir(&ctx.store).exists()
+        || recipients.is_ok_and(|dir| dir.exists())
+        || ctx.store.starts_with(ctx.stores_dir());
+    has_contents && ctx.store.join(".git").exists()
+}
+
 fn pull_and_push(ctx: &Context, prefer: Option<Side>) -> Result<String> {
     let cwd = &ctx.store;
-    // `--store` takes any folder. This one could be in a repo with somebody's code,
-    // or be one, and Git would commit and push that. A store is empty at first, but
-    // then it is where himitsu keeps them.
-    let is_store = cwd.join(".himitsu").exists() || cwd.starts_with(ctx.stores_dir());
-    if !is_store || !cwd.join(".git").exists() {
+    if !is_store(ctx) {
         return Err(HimitsuError::Git(
             "this is not a checkout of a store".into(),
         ));
