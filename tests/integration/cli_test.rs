@@ -3287,6 +3287,33 @@ fn sync_does_not_publish_edits_to_a_removed_recipient() {
 }
 
 #[test]
+fn rekey_shuts_out_a_recipient_removed_from_a_custom_folder() {
+    let (bare, mac, _other) = two_machines();
+    let retired = Machine::new(&bare);
+    // The store uses a folder of its own. The default one never had this key.
+    let himitsu = mac.store().join(".himitsu");
+    std::fs::create_dir(himitsu.join("team")).unwrap();
+    for name in ["self.pub", "other.pub"] {
+        let from = himitsu.join("recipients").join(name);
+        std::fs::copy(from, himitsu.join("team").join(name)).unwrap();
+    }
+    std::fs::write(
+        himitsu.join("config.yaml"),
+        "recipients_path: .himitsu/team\n",
+    )
+    .unwrap();
+    std::fs::write(himitsu.join("team/retired.pub"), retired.public_key()).unwrap();
+    mac.run(&["rekey", "--force"]).success();
+    retired.run(&["sync"]).success();
+    retired.assert_reads("prod/API_KEY", "old");
+
+    std::fs::remove_file(himitsu.join("team/retired.pub")).unwrap();
+    mac.run(&["rekey"]).success();
+    retired.run(&["sync"]).success();
+    retired.run(&["read", "prod/API_KEY"]).failure();
+}
+
+#[test]
 fn sync_stops_when_both_machines_changed_a_secret() {
     let (_bare, mac, other) = two_machines();
     other.run(&["set", "prod/API_KEY", "theirs"]).success();

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use ::age::x25519::Recipient;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 
@@ -216,11 +217,18 @@ pub fn save_store_config(store: &Path, cfg: &StoreFileConfig) -> Result<()> {
 
 /// Write an encrypted secret to `.himitsu/secrets/<path>.yaml`.
 ///
+/// - Records `recipients`, which must be the ones it was encrypted for: a rekey
+///   skips a secret whose record already matches the store's recipients.
 /// - On first write: sets `sops.created_at` to today's UTC date.
 /// - On subsequent writes: preserves `created_at` and pushes the previous
 ///   value into `sops.history` (capped at [`MAX_HISTORY`] entries).
 /// - Also removes any legacy `.age` file at the same path, if present.
-pub fn write_secret(store: &Path, secret_path: &str, ciphertext: &[u8]) -> Result<()> {
+pub fn write_secret(
+    store: &Path,
+    secret_path: &str,
+    ciphertext: &[u8],
+    recipients: &[Recipient],
+) -> Result<()> {
     let yaml_path = secrets_dir(store).join(format!("{secret_path}.yaml"));
 
     // Preserve metadata from any existing envelope.
@@ -240,10 +248,11 @@ pub fn write_secret(store: &Path, secret_path: &str, ciphertext: &[u8]) -> Resul
         (today(), vec![])
     };
 
-    // Collect recipient public keys for the sops metadata (informational).
-    let age = collect_recipient_strings(store)
-        .into_iter()
-        .map(|r| AgeRecipientMeta { recipient: r })
+    let age = recipients
+        .iter()
+        .map(|r| AgeRecipientMeta {
+            recipient: r.to_string(),
+        })
         .collect();
 
     let envelope = SecretEnvelope {
@@ -457,41 +466,6 @@ fn read_envelope(path: &Path) -> Result<SecretEnvelope> {
     })
 }
 
-/// Collect recipient public key strings from all `.pub` files in the store.
-///
-/// Walks both the current flat layout and any legacy group subdirectories so
-/// that stores mid-migration still produce the complete recipient set.
-fn collect_recipient_strings(store: &Path) -> Vec<String> {
-    let mut out = vec![];
-    collect_pub_strings_recursive(&recipients_dir(store), &mut out);
-    out.sort();
-    out.dedup();
-    out
-}
-
-fn collect_pub_strings_recursive(dir: &Path, out: &mut Vec<String>) {
-    if !dir.exists() {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let ft = entry.file_type().ok();
-        if ft.as_ref().map(|t| t.is_dir()).unwrap_or(false) {
-            collect_pub_strings_recursive(&path, out);
-        } else if path.extension().is_some_and(|e| e == "pub")
-            && let Ok(s) = std::fs::read_to_string(&path)
-        {
-            let trimmed = s.trim().to_string();
-            if !trimmed.is_empty() {
-                out.push(trimmed);
-            }
-        }
-    }
-}
-
 fn collect_paths_recursive(dir: &Path, prefix: &str, paths: &mut Vec<String>) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
@@ -626,8 +600,13 @@ impl SecretStore {
     }
 
     /// Write (encrypt) a secret to the store.
-    pub fn write_secret(&self, secret_path: &str, ciphertext: &[u8]) -> Result<()> {
-        write_secret(&self.root, secret_path, ciphertext)
+    pub fn write_secret(
+        &self,
+        secret_path: &str,
+        ciphertext: &[u8],
+        recipients: &[Recipient],
+    ) -> Result<()> {
+        write_secret(&self.root, secret_path, ciphertext, recipients)
     }
 
     /// Delete a secret from the store.
@@ -674,7 +653,7 @@ mod tests {
     fn write_and_read_secret() {
         let store = make_store();
         let data = b"hello world";
-        write_secret(store.path(), "prod/API_KEY", data).unwrap();
+        write_secret(store.path(), "prod/API_KEY", data, &[]).unwrap();
         let read_back = read_secret(store.path(), "prod/API_KEY").unwrap();
         assert_eq!(read_back, data);
     }
@@ -682,7 +661,7 @@ mod tests {
     #[test]
     fn write_creates_yaml_file() {
         let store = make_store();
-        write_secret(store.path(), "prod/API_KEY", b"secret").unwrap();
+        write_secret(store.path(), "prod/API_KEY", b"secret", &[]).unwrap();
         assert!(
             store
                 .path()
@@ -694,7 +673,7 @@ mod tests {
     #[test]
     fn yaml_file_contains_enc_prefix() {
         let store = make_store();
-        write_secret(store.path(), "prod/KEY", b"val").unwrap();
+        write_secret(store.path(), "prod/KEY", b"val", &[]).unwrap();
         let content =
             std::fs::read_to_string(store.path().join(".himitsu/secrets/prod/KEY.yaml")).unwrap();
         assert!(content.contains("ENC[age,"), "content: {content}");
@@ -705,12 +684,12 @@ mod tests {
     #[test]
     fn second_write_preserves_created_at_and_adds_history() {
         let store = make_store();
-        write_secret(store.path(), "prod/KEY", b"v1").unwrap();
+        write_secret(store.path(), "prod/KEY", b"v1", &[]).unwrap();
         let after_first =
             read_envelope(&store.path().join(".himitsu/secrets/prod/KEY.yaml")).unwrap();
         let created = after_first.himitsu.created_at.clone();
 
-        write_secret(store.path(), "prod/KEY", b"v2").unwrap();
+        write_secret(store.path(), "prod/KEY", b"v2", &[]).unwrap();
         let after_second =
             read_envelope(&store.path().join(".himitsu/secrets/prod/KEY.yaml")).unwrap();
 
@@ -730,7 +709,7 @@ mod tests {
     fn history_is_capped_at_max() {
         let store = make_store();
         for i in 0..=(MAX_HISTORY + 2) {
-            write_secret(store.path(), "k", format!("v{i}").as_bytes()).unwrap();
+            write_secret(store.path(), "k", format!("v{i}").as_bytes(), &[]).unwrap();
         }
         let env = read_envelope(&store.path().join(".himitsu/secrets/k.yaml")).unwrap();
         assert_eq!(env.himitsu.history.len(), MAX_HISTORY);
@@ -771,7 +750,7 @@ mod tests {
     #[test]
     fn delete_secret_removes_yaml_file() {
         let store = make_store();
-        write_secret(store.path(), "test/KEY", b"data").unwrap();
+        write_secret(store.path(), "test/KEY", b"data", &[]).unwrap();
         assert!(read_secret(store.path(), "test/KEY").is_ok());
         delete_secret(store.path(), "test/KEY").unwrap();
         assert!(read_secret(store.path(), "test/KEY").is_err());
@@ -780,7 +759,7 @@ mod tests {
     #[test]
     fn read_secret_meta_returns_created_at() {
         let store = make_store();
-        write_secret(store.path(), "prod/KEY", b"val").unwrap();
+        write_secret(store.path(), "prod/KEY", b"val", &[]).unwrap();
         let meta = read_secret_meta(store.path(), "prod/KEY").unwrap();
         assert!(meta.created_at.is_some());
         let date = meta.created_at.unwrap();

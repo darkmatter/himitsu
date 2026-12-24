@@ -104,7 +104,7 @@ pub fn run(args: TagArgs, ctx: &Context) -> Result<()> {
 
     let new_plaintext = secret_value::encode(&sv);
     let new_ciphertext = age::encrypt(&new_plaintext, &recipients)?;
-    store::write_secret(&effective_store, &secret_path, &new_ciphertext)?;
+    store::write_secret(&effective_store, &secret_path, &new_ciphertext, &recipients)?;
     println!("Updated tags for {secret_path}");
     Ok(())
 }

@@ -2303,7 +2303,7 @@ mod tests {
 
         let recipients = crate::crypto::age::collect_recipients(&store, None).unwrap();
         let ct = crate::crypto::age::encrypt(b"copied!", &recipients).unwrap();
-        crate::remote::store::write_secret(&store, "prod/API_KEY", &ct).unwrap();
+        crate::remote::store::write_secret(&store, "prod/API_KEY", &ct, &recipients).unwrap();
 
         let ctx = Context {
             data_dir,

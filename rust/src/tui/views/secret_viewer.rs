@@ -335,7 +335,7 @@ impl SecretViewerView {
                 store::rename_secret(&self.store_path, &self.path, &new_path)?;
                 self.path = new_path.clone();
             }
-            store::write_secret(&self.store_path, &self.path, &ciphertext)
+            store::write_secret(&self.store_path, &self.path, &ciphertext, &recipients)
         })?;
         if let Ok(meta) = store::read_secret_meta(&self.store_path, &self.path) {
             self.meta = meta;
@@ -970,7 +970,7 @@ mod tests {
         // Encrypt and write a secret through the real store writer.
         let recipients = age::collect_recipients(&store, None).unwrap();
         let ct = age::encrypt(b"s3cret", &recipients).unwrap();
-        store::write_secret(&store, "prod/API_KEY", &ct).unwrap();
+        store::write_secret(&store, "prod/API_KEY", &ct, &recipients).unwrap();
 
         let ctx = Context {
             data_dir,
@@ -1349,7 +1349,7 @@ s3cret";
         // Seed a second secret to collide with.
         let recipients = age::collect_recipients(&ctx.store, None).unwrap();
         let ct = age::encrypt(b"other", &recipients).unwrap();
-        store::write_secret(&ctx.store, "other/KEY", &ct).unwrap();
+        store::write_secret(&ctx.store, "other/KEY", &ct, &recipients).unwrap();
 
         let mut view =
             SecretViewerView::new(&ctx, "test/repo".into(), ctx.store.clone(), path.clone());
