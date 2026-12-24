@@ -3781,6 +3781,26 @@ fn sync_does_not_bring_back_a_branch_deleted_on_origin() {
     mac.assert_reads("prod/API_KEY", "new");
 }
 
+#[test]
+fn sync_takes_commits_only_from_origin() {
+    let (bare, mac, _other) = two_machines();
+    let config = mac.0.path().join("config.yaml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("auto_pull: false", "auto_pull: true")).unwrap();
+
+    // The branch follows a fork that has a commit of its own.
+    let fork = TempDir::new().unwrap();
+    git_in(fork.path(), &["init", "--bare", "-b", "main"]);
+    mac.git(&["remote", "add", "fork", &fork.path().to_string_lossy()]);
+    mac.run(&["set", "prod/FORK", "x", "--no-push"]).success();
+    mac.git(&["push", "--set-upstream", "fork", "HEAD:main"]);
+    mac.git(&["reset", "--hard", "origin/main"]);
+
+    mac.run(&["--remote", "acme/vault", "sync"]).success();
+    let log = git_in(bare.path(), &["log", "--format=%s", "main"]);
+    assert!(!String::from_utf8(log.stdout).unwrap().contains("FORK"));
+}
+
 /// A change that himitsu does not make itself, to a file in the store.
 #[cfg(unix)]
 fn assert_sync_refuses(change: impl Fn(&Path)) {
