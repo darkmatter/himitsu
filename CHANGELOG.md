@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `himitsu exec --tag <TAG> -- <cmd>` no longer needs a ref. The tags alone select the secrets, the same as `tag:<TAG>`.
 - `himitsu sync` and the TUI's sync keep local edits when both sides have new commits. They used to give up, or leave the store in a half-finished rebase. Secrets are now compared by value, so an edit made before pulling a rekey survives and is encrypted for the current recipients. A secret whose value changed on both sides stops the sync; `--prefer local` or `--prefer remote` settles it.
 - `set`, `write`, `rekey` and every other mutation warn when their change could not be committed or pushed. `himitsu check` and the TUI header report commits that were not pushed instead of "up to date" and "synced".
+- When a pull could not update a submodule of the store, the next change no longer commits the submodule's old version.
 - `himitsu remote add` and `himitsu init --name` no longer discard the unpushed commits of a store that is already checked out.
 - A secret records the recipients it was encrypted for. In a store with `recipients_path` set it recorded the keys in the default folder, so `himitsu rekey` could skip a secret that a removed recipient can still read. Run `himitsu rekey --force` once in such a store.
 - `himitsu join` now reads `key.pub`, so joining a store no longer requires the private key to be on disk.

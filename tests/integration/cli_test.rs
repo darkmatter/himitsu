@@ -3174,7 +3174,8 @@ impl Machine {
         std::fs::write(
             machine.0.path().join("gitconfig"),
             "[user]\n\tname = Test\n\temail = test@example.com\n\
-             [init]\n\tdefaultBranch = main\n[pull]\n\trebase = true\n",
+             [init]\n\tdefaultBranch = main\n[pull]\n\trebase = true\n\
+             [protocol \"file\"]\n\tallow = always\n",
         )
         .unwrap();
         machine.register(bare).success();
@@ -3474,6 +3475,57 @@ fn sync_delivers_to_origin_whatever_plain_git_push_is_set_to() {
     mac.run(&["sync"]).success();
     other.run(&["sync"]).success();
     other.assert_reads("prod/API_KEY", "new");
+}
+
+#[test]
+fn a_submodule_that_could_not_be_updated_is_not_taken_back() {
+    let (bare, mac, other) = two_machines();
+    let shared = TempDir::new().unwrap();
+    git_in(shared.path(), &["init", "--bare", "-b", "main"]);
+    let work = TempDir::new().unwrap();
+    let url = shared.path().to_string_lossy();
+    git_in(work.path(), &["clone", &url, "."]);
+    let publish = |text: &str| {
+        std::fs::write(work.path().join("note"), text).unwrap();
+        git_in(work.path(), &["add", "-A"]);
+        let who = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+        git_in(work.path(), &[&who[..], &["commit", "-m", text]].concat());
+        git_in(work.path(), &["push", "origin", "HEAD:main"]);
+    };
+    publish("one");
+    mac.git(&["submodule", "add", &url, ".himitsu/shared"]);
+    mac.run(&["sync"]).success();
+    other.run(&["sync"]).success();
+    other.git(&["submodule", "update", "--init"]);
+
+    publish("two");
+    mac.git(&["-C", ".himitsu/shared", "pull"]);
+    mac.run(&["sync"]).success();
+    let recorded = || {
+        let tree = git_in(bare.path(), &["rev-parse", "main:.himitsu/shared"]);
+        String::from_utf8(tree.stdout).unwrap()
+    };
+    let two = recorded();
+
+    // The store's remote is within reach, the submodule's is not.
+    other.git(&["fetch", "--no-recurse-submodules"]);
+    let away = shared.path().with_extension("away");
+    std::fs::rename(shared.path(), &away).unwrap();
+    other
+        .run(&["set", "prod/API_KEY", "new", "--no-push"])
+        .success();
+    other.run(&["sync"]).failure();
+    other.run(&["sync"]).failure();
+    other.run(&["set", "prod/API_KEY", "newer"]).success();
+    assert_eq!(recorded(), two, "the submodule went back to an old commit");
+
+    std::fs::rename(&away, shared.path()).unwrap();
+    other.run(&["sync"]).success();
+    assert_eq!(recorded(), two);
+    let note = other.store().join(".himitsu/shared/note");
+    assert_eq!(std::fs::read_to_string(note).unwrap(), "two");
+    mac.run(&["sync"]).success();
+    mac.assert_reads("prod/API_KEY", "newer");
 }
 
 #[cfg(unix)]
