@@ -232,19 +232,26 @@ fn reapply_local_changes(
     prefer: Option<Side>,
 ) -> Result<()> {
     let local = ctx.store.as_path();
-    let changed = git::run(
-        &["diff", "--name-only", "--no-renames", "-z", base, head],
-        local,
-    )?;
-    let changed: Vec<&str> = changed.split_terminator('\0').collect();
-    if let Some(path) = changed
-        .iter()
-        .find(|path| !path.starts_with(".himitsu/") || local.join(path).is_dir())
-    {
-        return Err(HimitsuError::Git(format!(
-            "local commits also change {path}, which himitsu does not manage; \
-             rebase and push those commits with git first"
-        )));
+    // Unlike `git diff`, this can be made to show every submodule that changed.
+    let args = [
+        "diff-tree",
+        "-r",
+        "-z",
+        "--ignore-submodules=none",
+        base,
+        head,
+    ];
+    let diff = git::run(&args, local)?;
+    let mut fields = diff.split_terminator('\0');
+    let mut changed = Vec::new();
+    while let (Some(modes), Some(path)) = (fields.next(), fields.next()) {
+        if !is_plain_file(modes, path) {
+            return Err(HimitsuError::Git(format!(
+                "local commits also change {path} in a way that himitsu does not; \
+                 rebase and push those commits with git first"
+            )));
+        }
+        changed.push(path);
     }
 
     let scratch = tempfile::tempdir()?;
@@ -287,9 +294,9 @@ fn merge_paths(
     let mut conflicts = Vec::new();
 
     for path in changed.iter().filter(|path| secret_name(path).is_none()) {
-        let mine = read_file(&local.join(path))?;
-        let theirs = read_file(&next.join(path))?;
-        match pick(&read_file(&before.join(path))?, &mine, &theirs).or(prefer) {
+        let mine = read_file(local, path)?;
+        let theirs = read_file(next, path)?;
+        match pick(&read_file(before, path)?, &mine, &theirs).or(prefer) {
             Some(Side::Local) => write_file(&next.join(path), mine)?,
             Some(Side::Remote) => {}
             None => conflicts.push(path.to_string()),
@@ -339,9 +346,9 @@ fn merge_secret(
 ) -> Result<Merged> {
     // An old store has `.age` files, which a rekey turns into `.yaml`.
     let files = |store: &Path| -> Result<_> {
-        let dir = store::secrets_dir(store);
-        let yaml = read_file(&dir.join(format!("{name}.yaml")))?;
-        Ok((yaml, read_file(&dir.join(format!("{name}.age")))?))
+        let yaml = read_file(store, &format!(".himitsu/secrets/{name}.yaml"))?;
+        let age = read_file(store, &format!(".himitsu/secrets/{name}.age"))?;
+        Ok((yaml, age))
     };
     let value = |store: &Path| match rekey::read_value(store, name, identities) {
         Err(HimitsuError::SecretNotFound(_)) => Ok(None),
@@ -413,6 +420,17 @@ fn pick<T: PartialEq>(base: &T, local: &T, remote: &T) -> Option<Side> {
     }
 }
 
+/// Whether `path` is a file like those that himitsu writes, on both sides of a
+/// diff. `modes` is what `git diff-tree` says about it, starting with the two
+/// modes. Only the contents of such a file can be carried over.
+fn is_plain_file(modes: &str, path: &str) -> bool {
+    let mut modes = modes.trim_start_matches(':').split(' ').take(2);
+    path.starts_with(".himitsu/")
+        // This stands for bytes that are not UTF-8, so it is not the file's name.
+        && !path.contains(char::REPLACEMENT_CHARACTER)
+        && modes.all(|mode| ["100644", "000000"].contains(&mode))
+}
+
 /// The name of the secret stored at `path`, which is relative to the store.
 fn secret_name(path: &str) -> Option<&str> {
     let file = path.strip_prefix(".himitsu/secrets/")?;
@@ -420,11 +438,21 @@ fn secret_name(path: &str) -> Option<&str> {
         .or_else(|| file.strip_suffix(".age"))
 }
 
-fn read_file(path: &Path) -> Result<Option<Vec<u8>>> {
-    match std::fs::read(path) {
+/// The contents of the file at `path`, which is relative to `store`, if it exists.
+fn read_file(store: &Path, path: &str) -> Result<Option<Vec<u8>>> {
+    // What a link leads to would be compared, and overwritten.
+    let mut parts = Path::new(path).ancestors();
+    if let Some(link) = parts.find(|part| store.join(part).is_symlink()) {
+        return Err(HimitsuError::Git(format!(
+            "{} is a link, which himitsu does not follow; \
+             rebase and push your local commits with git first",
+            link.display()
+        )));
+    }
+    match std::fs::read(store.join(path)) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(std::io::Error::new(e.kind(), format!("{}: {e}", path.display())).into()),
+        Err(e) => Err(std::io::Error::new(e.kind(), format!("{path}: {e}")).into()),
     }
 }
 
