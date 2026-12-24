@@ -460,12 +460,23 @@ himitsu ls prod --tag pci --tag rotate-2026-q1
 
 ### `himitsu rekey [prefix]`
 
-Re-encrypt secrets for the current recipient set. Run after adding or removing recipients.
+Re-encrypt secrets whose recipients have changed. Run after adding or removing recipients.
 
 ```bash
 himitsu rekey         # everything
 himitsu rekey prod    # one subtree
 ```
+
+A secret stays with the recipients it was written for. These are the store's,
+unless it was set in a project whose config has a `recipients_path`: a folder in
+the store that lists who that project's secrets are for. Set such a secret with
+`--project`, or in the TUI opened in that project. Rekeying or syncing it
+elsewhere does not open it to the rest of the store.
+
+`--force` re-encrypts every matched secret for the recipients in use where you run
+it: the project's with `--project`, or else the store's. Secrets that an earlier
+version of himitsu wrote do not record whom they are for. A plain `rekey` takes
+them to be for the recipients in use too.
 
 ### `himitsu search <query>`
 
@@ -606,21 +617,21 @@ himitsu sync                # sync all stores; does not rekey
 himitsu sync org/repo       # sync one store; does not rekey
 himitsu sync --rekey        # also re-encrypt secrets with recipient drift
 himitsu sync --prefer local # settle a conflict by keeping your value (or `remote`)
-himitsu --project sync      # sync the project's store, for the project's recipients
+himitsu --project sync      # sync the project's store
 ```
 
-`--project`, `--remote` and `--store` limit sync to the store they select. Use
-`--project` when the project sets a `recipients_path` of its own: a plain sync
-does not read project configs.
+`--project`, `--remote` and `--store` limit sync to the store they select.
 
 When both sides have new commits, your edits are re-applied on top of the
-remote's and encrypted for its current recipients, so an edit made before
+remote's and encrypted for the current recipients, so an edit made before
 pulling someone's rekey is kept. Only the value you ended with is sent, not the
 ones you wrote on the way there.
 
 If a secret's value was changed on both sides, sync stops and exits non-zero
-until you pass `--prefer`. Until then your secrets stay as they are and nothing
-is pushed, though changes you had not committed yet are now a local commit.
+until you pass `--prefer`. It also stops at an edit that an earlier version of
+himitsu made, since that does not say whom the secret is for, and tells you how to
+settle it. Until then your secrets stay as they are and nothing is pushed, though
+changes you had not committed yet are now a local commit.
 
 Do not merge or rebase a store with plain git. Git merges ciphertext line by
 line, and under `pull.rebase` the "ours" in `git pull -X ours` is the *remote*

@@ -3230,6 +3230,26 @@ impl Machine {
         }
     }
 
+    /// Make the store's copy of `path` look as earlier versions wrote it: with the
+    /// keys in the default folder, whoever can read it.
+    fn age_envelope(&self, path: &str) {
+        let himitsu = self.store().join(".himitsu");
+        let file = himitsu.join(format!("secrets/{path}.yaml"));
+        let mut envelope: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let meta = envelope["himitsu"].as_mapping_mut().unwrap();
+        meta.remove("version");
+        meta.remove("project_recipients_path");
+        let mut keys: Vec<_> = std::fs::read_dir(himitsu.join("recipients"))
+            .unwrap()
+            .map(|key| std::fs::read_to_string(key.unwrap().path()).unwrap())
+            .map(|key| BTreeMap::from([("recipient", key.trim().to_string())]))
+            .collect();
+        keys.sort();
+        meta.insert("age".into(), serde_yaml::to_value(keys).unwrap());
+        std::fs::write(file, serde_yaml::to_string(&envelope).unwrap()).unwrap();
+    }
+
     /// Make the store use `folder` instead of the default one.
     fn use_recipients_folder(&self, folder: &str) {
         std::fs::write(
@@ -3256,16 +3276,43 @@ fn two_machines() -> (TempDir, Machine, Machine) {
     (bare, mac, other)
 }
 
-/// A project on `acme/vault` that lists its recipients in a folder of its own.
-fn project_with_recipients(folder: &str) -> TempDir {
-    let project = TempDir::new().unwrap();
-    git_in(project.path(), &["init"]);
-    std::fs::write(
-        project.path().join("himitsu.yaml"),
-        format!("default_store: acme/vault\nrecipients_path: .himitsu/{folder}\n"),
-    )
-    .unwrap();
-    project
+/// A project on the store of [`two_machines`] that lists both of them, but not
+/// `outsider`, who can read the rest of the store.
+struct Team {
+    project: TempDir,
+    outsider: Machine,
+}
+
+impl Team {
+    fn new(bare: &TempDir, mac: &Machine, other: &Machine) -> Self {
+        let outsider = Machine::new(bare);
+        let key = outsider.public_key();
+        mac.add_recipients_folder("team");
+        mac.run(&["recipient", "add", "outsider", "--age-key", &key])
+            .success();
+        mac.run(&["rekey"]).success();
+        other.run(&["sync"]).success();
+
+        let project = TempDir::new().unwrap();
+        git_in(project.path(), &["init"]);
+        std::fs::write(
+            project.path().join("himitsu.yaml"),
+            "default_store: acme/vault\nrecipients_path: .himitsu/team\n",
+        )
+        .unwrap();
+        Self { project, outsider }
+    }
+
+    /// Run himitsu on `machine`, for this project.
+    fn run(&self, machine: &Machine, args: &[&str]) {
+        let project = format!("--project={}", self.project.path().display());
+        machine.run(&[&[&project[..]], args].concat()).success();
+    }
+
+    fn assert_private(&self, path: &str) {
+        self.outsider.run(&["sync"]).success();
+        self.outsider.run(&["read", path]).failure();
+    }
 }
 
 fn git_in(dir: &Path, args: &[&str]) -> std::process::Output {
@@ -3381,55 +3428,95 @@ fn sync_encrypts_for_the_recipients_folder_it_pulled() {
 }
 
 #[test]
-fn sync_goes_back_to_the_project_recipients_when_a_store_drops_its_own() {
+fn a_project_secret_stays_with_the_project_when_the_store_changes_folders() {
     let (bare, mac, other) = two_machines();
-    let retired = Machine::new(&bare);
-    // The default folder has a key that neither the store nor the project uses.
+    let team = Team::new(&bare, &mac, &other);
+    // While the store sets a folder of its own, that one applies.
     other.add_recipients_folder("ops");
-    other.add_recipients_folder("team");
-    let default = other.store().join(".himitsu/recipients/retired.pub");
-    std::fs::write(default, retired.public_key()).unwrap();
     other.use_recipients_folder("ops");
     other.run(&["sync"]).success();
     mac.run(&["sync"]).success();
+    team.run(&mac, &["set", "prod/API_KEY", "new"]);
 
+    other.run(&["sync"]).success();
     std::fs::remove_file(other.store().join(".himitsu/config.yaml")).unwrap();
     other.run(&["sync"]).success();
-    mac.run(&["set", "prod/API_KEY", "new"]).success();
-
-    let project = project_with_recipients("team");
-    let project = format!("--project={}", project.path().display());
-    mac.run(&[&project, "sync", "--rekey"]).success();
-
+    mac.run(&["sync", "--rekey"]).success();
+    team.assert_private("prod/API_KEY");
     other.run(&["sync"]).success();
     other.assert_reads("prod/API_KEY", "new");
-    retired.run(&["sync"]).success();
-    retired.run(&["read", "prod/API_KEY"]).failure();
 }
 
 #[test]
 fn sync_does_not_open_a_project_secret_to_the_whole_store() {
     let (bare, mac, other) = two_machines();
-    let outsider = Machine::new(&bare);
-    // The store lists a key that the project leaves out.
-    other.add_recipients_folder("team");
-    let key = outsider.public_key();
-    other
-        .run(&["recipient", "add", "outsider", "--age-key", &key])
-        .success();
-    mac.run(&["sync"]).success();
-
-    let project = project_with_recipients("team");
-    let project = format!("--project={}", project.path().display());
+    let team = Team::new(&bare, &mac, &other);
     other.run(&["set", "prod/OTHER", "x"]).success();
-    mac.run(&[&project, "set", "prod/API_KEY", "new"]).success();
-    // Without `--project`, sync does not know who the project lists.
+    team.run(&mac, &["set", "prod/API_KEY", "new"]);
     mac.run(&["sync"]).success();
 
     other.run(&["sync"]).success();
     other.assert_reads("prod/API_KEY", "new");
-    outsider.run(&["sync"]).success();
-    outsider.run(&["read", "prod/API_KEY"]).failure();
+    team.assert_private("prod/API_KEY");
+}
+
+#[test]
+fn sync_keeps_a_secret_that_either_machine_gave_to_a_project() {
+    let (bare, mac, other) = two_machines();
+    let team = Team::new(&bare, &mac, &other);
+    mac.run(&["set", "prod/MINE", "old"]).success();
+    other.run(&["sync"]).success();
+
+    // Each machine takes one secret from the store and changes the other one.
+    team.run(&other, &["rekey", "--force", "prod/API_KEY"]);
+    other.run(&["set", "prod/MINE", "new"]).success();
+    team.run(&mac, &["rekey", "--force", "prod/MINE"]);
+    mac.run(&["set", "prod/API_KEY", "new"]).success();
+    mac.run(&["sync"]).success();
+
+    other.run(&["sync"]).success();
+    for path in ["prod/API_KEY", "prod/MINE"] {
+        for machine in [&mac, &other] {
+            machine.assert_reads(path, "new");
+        }
+        team.assert_private(path);
+    }
+}
+
+#[test]
+fn a_project_secret_stays_with_the_project_when_it_is_encrypted_again() {
+    let (bare, mac, other) = two_machines();
+    let team = Team::new(&bare, &mac, &other);
+    team.run(&mac, &["set", "prod/TEAM", "team"]);
+    for command in [
+        &["sync", "--rekey"][..],
+        &["rekey"],
+        &["tag", "prod/TEAM", "add", "pci"],
+    ] {
+        mac.run(command).success();
+        team.assert_private("prod/TEAM");
+    }
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/TEAM", "team");
+}
+
+#[test]
+fn sync_asks_who_an_edit_from_an_earlier_version_is_for() {
+    let (bare, mac, other) = two_machines();
+    let team = Team::new(&bare, &mac, &other);
+    other.run(&["set", "prod/OTHER", "x"]).success();
+    team.run(&mac, &["set", "prod/API_KEY", "new"]);
+    mac.age_envelope("prod/API_KEY");
+    mac.run(&["sync"])
+        .failure()
+        .stderr(predicate::str::contains("prod/API_KEY").and(predicate::str::contains("--force")));
+    mac.assert_reads("prod/API_KEY", "new");
+
+    team.run(&mac, &["rekey", "--force", "prod/API_KEY"]);
+    mac.run(&["sync"]).success();
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "new");
+    team.assert_private("prod/API_KEY");
 }
 
 #[test]

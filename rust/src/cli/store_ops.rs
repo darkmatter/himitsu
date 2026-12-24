@@ -108,7 +108,8 @@ pub fn rekey(ctx: &Context, path_prefix: Option<&str>) -> Result<usize> {
         None => "rekey".to_string(),
     };
     run_mutation(ctx, &msg, false, || {
-        super::rekey::rekey_store(ctx, path_prefix, false)
+        use super::rekey::{Scope, rekey_store};
+        Ok(rekey_store(ctx, path_prefix, Scope::Changed)?.count)
     })
 }
 

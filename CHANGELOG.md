@@ -27,13 +27,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Made `himitsu sync` skip commit and push for a store whose pull fails, continuing with remaining stores instead
 - `himitsu sync` pushes every local commit the remote lacks, always to `origin`, and exits non-zero when a store could not be synced or the rekey it was asked for failed
 - `himitsu sync` with `--remote`, `--project` or `--store` syncs only the store they select, as does the GitHub Action with its `remote` input. A store named on the command line that is not checked out is an error
+- A secret stays with the recipients it was written for: the store's, or those of the project it was set in, if that sets a `recipients_path`. `rekey`, `sync`, `tag` and edits in the TUI used to encrypt it for the recipients in use where they ran, which opened a project's secret to the whole store. `himitsu rekey --force` still does that. Secrets from earlier versions do not record whom they are for: `himitsu rekey` treats them as before, while `himitsu sync --rekey` and the TUI's sync leave them to it
 
 ### Deprecated
 - Proto fields `SecretEntry.environment`, `SecretEnvelope.environment`, `StoreManifest.environments`: marked `[deprecated = true]`. Writing these fields is disabled. A follow-up release will replace them with `reserved`. Rollback to a pre-migration binary is NOT supported once secrets have been re-encrypted by the new binary.
 
 ### Fixed
 - `himitsu exec --tag <TAG> -- <cmd>` no longer needs a ref. The tags alone select the secrets, the same as `tag:<TAG>`.
-- `himitsu sync` and the TUI's sync keep local edits when both sides have new commits. They used to give up, or leave the store in a half-finished rebase. Secrets are now compared by value, so an edit made before pulling a rekey survives and is encrypted for the current recipients. A secret whose value changed on both sides stops the sync; `--prefer local` or `--prefer remote` settles it.
+- `himitsu sync` and the TUI's sync keep local edits when both sides have new commits. They used to give up, or leave the store in a half-finished rebase. Secrets are now compared by value, so an edit made before pulling a rekey survives and is encrypted for the current recipients. A secret whose value changed on both sides stops the sync; `--prefer local` or `--prefer remote` settles it. So does an unpushed edit from an earlier version, which does not say whom the secret is for; `himitsu rekey --force <secret>` settles that.
 - `set`, `write`, `rekey` and every other mutation warn when their change could not be committed or pushed. `himitsu check` and the TUI header report commits that were not pushed instead of "up to date" and "synced".
 - When a pull could not update a submodule of the store, the next change no longer commits the submodule's old version.
 - `himitsu remote add` and `himitsu init --name` no longer discard the unpushed commits of a store that is already checked out.

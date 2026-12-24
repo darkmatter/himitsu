@@ -15,24 +15,40 @@ use crate::remote::store;
 pub struct RekeyArgs {
     /// Path prefix to filter which secrets to re-encrypt. If omitted, checks all.
     pub path: Option<String>,
-    /// Re-encrypt every matched secret, even when its recipients are current.
+    /// Re-encrypt every matched secret, for the recipients in use here: the
+    /// project's with `--project`, or else the store's.
     #[arg(long)]
     pub force: bool,
 }
 
-/// Re-encrypt secrets in `ctx.store` for the current recipient set.
-///
-/// By default, only secrets whose stored recipient metadata differs from the
-/// effective recipient set are rewritten. `force` re-encrypts every matched
-/// secret. Returns the count of re-encrypted secrets.
-/// `path_prefix`, if given, limits re-encryption to secrets under that prefix.
-pub fn rekey_store(ctx: &Context, path_prefix: Option<&str>, force: bool) -> Result<usize> {
-    let identities = ctx.load_identities()?;
-    let recipients = age::collect_recipients(&ctx.store, ctx.recipients_path.as_deref())?;
-    if recipients.is_empty() {
-        return Err(HimitsuError::Recipient("no recipients found".into()));
-    }
+/// Which secrets to rekey.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// Those whose recipients have changed, if their files say who these are.
+    Known,
+    /// Also files from earlier versions. They do not say, and are taken to be for
+    /// the recipients in use here.
+    Changed,
+    /// All of them, for the recipients in use here.
+    All,
+}
 
+/// What a rekey did.
+#[derive(Debug, Default)]
+pub struct Rekeyed {
+    /// How many secrets were re-encrypted.
+    pub count: usize,
+    /// How many were left alone although their recipients have changed.
+    pub left: usize,
+}
+
+/// Re-encrypt secrets in `ctx.store`.
+///
+/// Unless `scope` is [`Scope::All`], a secret stays with the recipients it was
+/// written for: the store's, or those of the project it was set in.
+/// `path_prefix`, if given, limits re-encryption to secrets under that prefix.
+pub fn rekey_store(ctx: &Context, path_prefix: Option<&str>, scope: Scope) -> Result<Rekeyed> {
+    let identities = ctx.load_identities()?;
     let all_paths = store::list_secrets(&ctx.store, None)?;
     let paths_to_process: Vec<String> = match path_prefix {
         Some(prefix) => {
@@ -45,24 +61,42 @@ pub fn rekey_store(ctx: &Context, path_prefix: Option<&str>, force: bool) -> Res
         None => all_paths,
     };
 
-    let mut count = 0;
+    let mut done = Rekeyed::default();
     for path in &paths_to_process {
-        if !force && is_current(&ctx.store, path, &recipients)? {
-            continue;
+        let meta = store::read_secret_meta(&ctx.store, path)?;
+        let in_use = ctx.recipients_path.as_deref();
+        let project_path = match scope {
+            Scope::All => in_use,
+            Scope::Known | Scope::Changed => meta.written_for().unwrap_or(in_use),
+        };
+        let recipients = age::collect_recipients(&ctx.store, project_path)?;
+        if scope != Scope::All {
+            if is_current(&meta, &recipients) {
+                continue;
+            }
+            // A project's secret is for its own people to re-encrypt.
+            let is_mine = meta.project_recipients_path.is_none()
+                || identities
+                    .iter()
+                    .any(|id| recipients.contains(&id.to_public()));
+            if !is_mine || (scope == Scope::Known && meta.written_for().is_none()) {
+                done.left += 1;
+                continue;
+            }
         }
         let value = read_value(&ctx.store, path, &identities)?;
-        write_value(&ctx.store, path, value, &recipients)?;
-        count += 1;
+        write_value(&ctx.store, path, value, project_path)?;
+        done.count += 1;
     }
-    Ok(count)
+    Ok(done)
 }
 
-/// Whether the recipients recorded in the secret at `path` are `recipients`.
-pub(super) fn is_current(store: &Path, path: &str, recipients: &[Recipient]) -> Result<bool> {
-    let mut recorded = store::read_secret_meta(store, path)?.recipients;
+/// Whether the recipients recorded in a secret are `recipients`.
+pub(super) fn is_current(meta: &store::SecretMeta, recipients: &[Recipient]) -> bool {
+    let mut recorded = meta.recipients.clone();
     recorded.sort();
     recorded.dedup();
-    Ok(recipients.iter().map(ToString::to_string).eq(recorded))
+    recipients.iter().map(ToString::to_string).eq(recorded)
 }
 
 /// Decrypt the current value of the secret at `path`.
@@ -82,14 +116,20 @@ pub(super) fn read_value(store: &Path, path: &str, identities: &[Identity]) -> R
     ))
 }
 
-/// Encrypt `value` to `recipients` and write it as the newest version of the
-/// secret at `path`.
+/// Write `value` as the newest version of the secret at `path`, encrypted for the
+/// recipients of `store`, or for those that `project_path` lists there.
 pub(super) fn write_value(
     store: &Path,
     path: &str,
     value: Decoded,
-    recipients: &[Recipient],
+    project_path: Option<&str>,
 ) -> Result<()> {
+    let recipients = age::collect_recipients(store, project_path)?;
+    if recipients.is_empty() {
+        return Err(HimitsuError::Recipient(format!(
+            "no recipients found for {path}"
+        )));
+    }
     let value = SecretValue {
         data: value.data,
         content_type: String::new(),
@@ -101,16 +141,20 @@ pub(super) fn write_value(
         env_key: value.env_key,
         tags: value.tags,
     };
-    let ciphertext = age::encrypt(&secret_value::encode(&value), recipients)?;
-    store::write_secret(store, path, &ciphertext, recipients)
+    let ciphertext = age::encrypt(&secret_value::encode(&value), &recipients)?;
+    store::write_secret(store, path, &ciphertext, &recipients, project_path)
 }
 
 pub fn run(args: RekeyArgs, ctx: &Context) -> Result<()> {
-    let count = rekey_store(ctx, args.path.as_deref(), args.force)?;
-    let recipients = age::collect_recipients(&ctx.store, ctx.recipients_path.as_deref())?;
-    println!(
-        "Re-encrypted {count} secret(s) for {} recipient(s)",
-        recipients.len()
-    );
+    let scope = if args.force {
+        Scope::All
+    } else {
+        Scope::Changed
+    };
+    let Rekeyed { count, left } = rekey_store(ctx, args.path.as_deref(), scope)?;
+    println!("Re-encrypted {count} secret(s)");
+    if left > 0 {
+        eprintln!("warning: {left} secret(s) left to a project that does not list your key");
+    }
     Ok(())
 }

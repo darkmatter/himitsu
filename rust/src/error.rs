@@ -80,6 +80,15 @@ pub enum HimitsuError {
     )]
     SyncConflict(Vec<String>),
 
+    /// Secrets that cannot be encrypted again without guessing who they are for.
+    #[error(
+        "last changed by an earlier version of himitsu, which did not record who they \
+         are for: {}. Nothing was merged or pushed; run `himitsu rekey --force [secret]`, \
+         with `--project` for the secrets of a project, and sync again",
+        .0.join(", ")
+    )]
+    UnclearRecipients(Vec<String>),
+
     // ── Output generation & external tooling ────────────────────────────
     #[error("generate error: {0}")]
     GenerateError(String),

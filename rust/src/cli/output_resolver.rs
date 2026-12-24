@@ -366,7 +366,7 @@ mod tests {
         };
         let wire = secret_value::encode(&sv);
         let ct = hage::encrypt(&wire, recipients).unwrap();
-        store::write_secret(store_path, path, &ct, recipients).unwrap();
+        store::write_secret(store_path, path, &ct, recipients, None).unwrap();
     }
 
     fn store_recipients(ctx: &Context) -> Vec<::age::x25519::Recipient> {
