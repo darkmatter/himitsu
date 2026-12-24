@@ -402,8 +402,13 @@ fn merge_secret(
     // separately where both sides say it.
     let meta = |store| store::read_secret_meta(store, name);
     let (base, mine, theirs) = (meta(before)?, meta(local)?, meta(next)?);
+    let is_moved = mine.written_for() != base.written_for();
+    let is_there = files(next)? != (None, None);
     let for_side = match [mine.written_for(), theirs.written_for()] {
         [Some(mine), Some(theirs)] => pick(&base.written_for(), &Some(mine), &Some(theirs)),
+        // An earlier version changed the value there. That does not say whether the
+        // new one is for whom the secret is for here.
+        [Some(_), None] if side == Side::Remote && is_moved && is_there => None,
         _ => Some(side),
     };
     let Some(for_side) = for_side.or(prefer) else {
@@ -434,10 +439,10 @@ fn merge_secret(
     let Some(project_path) = written_for else {
         return Ok(Merged::Unclear);
     };
-    let is_there = side == Side::Remote
+    let is_done = side == Side::Remote
         && theirs.written_for() == written_for
         && rekey::is_current(&theirs, &age::collect_recipients(next, project_path)?);
-    if !is_there {
+    if !is_done {
         // A local file is never copied. It can hold earlier values that were not
         // pushed either, for recipients who were removed since. Its value is
         // encrypted afresh instead, on top of the history the remote has.
