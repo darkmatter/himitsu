@@ -160,12 +160,12 @@ fn deliver(ctx: &Context, upstream: Option<&str>) -> Result<()> {
 ///
 /// `--store` takes any folder. That could be a repo with somebody's code, or a
 /// folder in one, and sync would commit and push what is in it. A project's repo
-/// can even have a `.himitsu` folder, for the project's config. A new store is
-/// still empty, but it is where himitsu keeps them.
+/// can even have a `.himitsu` folder, for the project's config, and a folder like
+/// the one that this config names. A new store is still empty, but it is where
+/// himitsu keeps them.
 fn is_store(ctx: &Context) -> bool {
-    let recipients = store::recipients_dir_with_override(&ctx.store, None);
     let has_contents = store::secrets_dir(&ctx.store).exists()
-        || recipients.is_ok_and(|dir| dir.exists())
+        || store::recipients_dir(&ctx.store).exists()
         || ctx.store.starts_with(ctx.stores_dir());
     has_contents && ctx.store.join(".git").exists()
 }

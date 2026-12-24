@@ -3953,8 +3953,9 @@ fn sync_leaves_repos_that_are_not_stores_alone() {
     git_in(code.path(), &["init"]);
     // A project can have its config where a store has one.
     std::fs::create_dir(code.path().join(".himitsu")).unwrap();
-    let config = "default_store: acme/vault\nrecipients_path: .himitsu/team\n";
+    let config = "default_store: acme/vault\nrecipients_path: team\n";
     std::fs::write(code.path().join(".himitsu/config.yaml"), config).unwrap();
+    std::fs::create_dir(code.path().join("team")).unwrap();
     std::fs::write(code.path().join("draft"), "x").unwrap();
     git_in(code.path(), &["add", "draft"]);
 
