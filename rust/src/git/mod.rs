@@ -122,12 +122,18 @@ pub fn push(cwd: &Path) -> Result<String> {
     run(&["push"], cwd)
 }
 
+/// All that a store holds until it is first used: its creator's public key.
+const NEW_STORE_FILE: &str = ".himitsu/recipients/self.pub";
+
 /// Fetch origin and update the working tree to the remote default branch.
 ///
 /// Uses a normal fast-forward pull when an upstream is configured. For local
 /// stores that were initialized before an upstream existed, falls back to
 /// checking out `origin/HEAD` (or `origin/main`/`origin/master`) so adding an
 /// existing store restores the files instead of leaving the checkout empty.
+///
+/// That fallback abandons whatever origin does not have, so it is refused unless
+/// the store is still as himitsu created it.
 pub fn pull_or_checkout_origin(cwd: &Path) -> Result<()> {
     run(&["fetch", "--quiet", "origin"], cwd)?;
     if run(&["pull", "--ff-only", "--recurse-submodules"], cwd).is_ok() {
@@ -135,10 +141,24 @@ pub fn pull_or_checkout_origin(cwd: &Path) -> Result<()> {
     }
 
     let branch = origin_default_branch(cwd)?;
-    run(
-        &["checkout", "-B", &branch, &format!("origin/{branch}")],
-        cwd,
-    )?;
+    let upstream = format!("origin/{branch}");
+    let unpushed = run(&["rev-list", &format!("{upstream}..HEAD")], cwd).unwrap_or_default();
+    let unrelated = run(&["merge-base", &upstream, "HEAD"], cwd).is_err();
+    let files = run(&["ls-tree", "-r", "--name-only", "HEAD"], cwd).unwrap_or_default();
+    let is_new = unrelated && files.lines().all(|file| file == NEW_STORE_FILE);
+    if !unpushed.is_empty() && !is_new {
+        let advice = if unrelated {
+            "It was not created from origin, so the two cannot be combined. Move it elsewhere, \
+             run `himitsu remote add` again and set the secrets that origin lacks."
+        } else {
+            "Run `himitsu sync` to deliver them."
+        };
+        return Err(HimitsuError::NotPushed(format!(
+            "{} has commits that are not on {upstream}. {advice}",
+            cwd.display()
+        )));
+    }
+    run(&["checkout", "-B", &branch, &upstream], cwd)?;
     let _ = run(&["submodule", "update", "--init", "--recursive"], cwd);
     Ok(())
 }

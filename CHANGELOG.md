@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `himitsu exec --tag <TAG> -- <cmd>` no longer needs a ref. The tags alone select the secrets, the same as `tag:<TAG>`.
 - `himitsu sync` and the TUI's sync keep local edits when both sides have new commits. They used to give up, or leave the store in a half-finished rebase. Secrets are now compared by value, so an edit made before pulling a rekey survives and is encrypted for the current recipients. A secret whose value changed on both sides stops the sync; `--prefer local` or `--prefer remote` settles it.
 - `set`, `write`, `rekey` and every other mutation warn when their commit could not be pushed. `himitsu check` and the TUI header report such commits instead of "up to date" and "synced".
+- `himitsu remote add` and `himitsu init --name` no longer discard the unpushed commits of a store that is already checked out.
 - `himitsu join` now reads `key.pub`, so joining a store no longer requires the private key to be on disk.
 - `himitsu exec` now correctly exits 1 when a selector matches no secrets.
 - All secret-path subcommands (`get`, `read`, `set`, `write`, `ls`, `rekey`, `exec`) now emit `himitsu __complete-paths --fuzzy` in generated shell completions; previously `exec` was explicitly excluded from fuzzy matching
