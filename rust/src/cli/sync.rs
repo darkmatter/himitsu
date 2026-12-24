@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use clap::{Args, ValueEnum};
@@ -60,49 +61,24 @@ pub fn run(args: SyncArgs, ctx: &Context) -> Result<()> {
             continue;
         }
 
-        let store_ctx = Context {
-            recipients_path: store::load_store_config(&store_path)
-                .ok()
-                .and_then(|cfg| cfg.recipients_path),
+        let mut store_ctx = Context {
+            recipients_path: None,
             store: store_path,
             ..ctx.clone()
         };
-
-        let summary = match sync_store(&store_ctx, args.prefer) {
-            Ok(summary) => summary,
+        // Rekey only when explicitly requested: age encryption produces fresh
+        // ciphertext, so routine rekeying makes every secret conflict-prone.
+        let synced = if args.rekey {
+            sync_and_rekey(&mut store_ctx, args.prefer)
+        } else {
+            sync_store(&mut store_ctx, args.prefer)
+        };
+        match synced {
+            Ok(summary) => println!("{slug}: {summary}"),
             Err(e) => {
                 eprintln!("warning: sync failed for '{slug}': {e}");
                 failed.push(slug.as_str());
-                continue;
             }
-        };
-
-        // Rekey only when explicitly requested: age encryption produces fresh
-        // ciphertext, so routine rekeying makes every secret conflict-prone.
-        let rekey_count = if args.rekey {
-            match rekey::rekey_store(&store_ctx, None, false) {
-                Ok(n) => n,
-                Err(e) => {
-                    eprintln!("warning: rekey failed for '{slug}': {e}");
-                    0
-                }
-            }
-        } else {
-            0
-        };
-
-        if store_ctx.commit(&format!("himitsu sync: rekey in {slug}"))
-            && let Err(e) = store_ctx.push()
-        {
-            eprintln!("warning: sync failed for '{slug}': {e}");
-            failed.push(slug.as_str());
-            continue;
-        }
-
-        if args.rekey {
-            println!("{slug}: {summary}, {rekey_count} secret(s) rekeyed");
-        } else {
-            println!("{slug}: {summary}");
         }
     }
 
@@ -120,24 +96,75 @@ pub fn run(args: SyncArgs, ctx: &Context) -> Result<()> {
 /// has, keep local edits, and push every commit the remote lacks.
 ///
 /// Returns a one-line summary and prints nothing, so the TUI can call it too.
-pub fn sync_store(ctx: &Context, prefer: Option<Side>) -> Result<String> {
-    let cwd = &ctx.store;
-    let branch = git::run(&["symbolic-ref", "--short", "HEAD"], cwd).map_err(|_| {
-        HimitsuError::Git("the store is not on a branch; see `himitsu git status`".into())
-    })?;
-    let branch = branch.trim();
-    let upstream = format!("origin/{branch}");
-    let count = |range: &str| -> usize {
-        git::run(&["rev-list", "--count", range], cwd)
-            .ok()
-            .and_then(|n| n.trim().parse().ok())
-            .unwrap_or(0)
+pub fn sync_store(ctx: &mut Context, prefer: Option<Side>) -> Result<String> {
+    // A store's own setting comes first, so without one `ctx` has the project's.
+    let project_path = match recipients_path(&ctx.store, None)? {
+        None => ctx.recipients_path.clone(),
+        Some(_) => None,
     };
+    let synced = pull_and_push(ctx, project_path.as_deref(), prefer);
+    // Whatever is encrypted next has to use the setting that was just pulled.
+    ctx.recipients_path = recipients_path(&ctx.store, project_path.as_deref())?;
+    let _ = crate::completions_cache::refresh_store(&ctx.state_dir, &ctx.store);
+    synced
+}
+
+/// [`sync_store`], then re-encrypt the secrets whose recipients have changed.
+pub fn sync_and_rekey(ctx: &mut Context, prefer: Option<Side>) -> Result<String> {
+    let summary = sync_store(ctx, prefer)?;
+    let rekeyed = rekey::rekey_store(ctx, None, false);
+    // A rekey that stops half-way leaves whole files behind, so what it did is
+    // delivered either way.
+    if ctx.commit("himitsu sync: rekey")? {
+        deliver(ctx)?;
+    }
+    Ok(format!("{summary}, {} secret(s) rekeyed", rekeyed?))
+}
+
+/// The recipients folder that `store` is set to use, or else the project's.
+fn recipients_path(store: &Path, project_path: Option<&str>) -> Result<Option<String>> {
+    let own = store::load_store_config(store)?.recipients_path;
+    Ok(own.or_else(|| project_path.map(str::to_string)))
+}
+
+fn current_branch(store: &Path) -> Result<String> {
+    let branch = git::run(&["branch", "--show-current"], store)?;
+    match branch.trim() {
+        "" => Err(HimitsuError::Git(
+            "the store is not on a branch; see `himitsu git status`".into(),
+        )),
+        branch => Ok(branch.to_string()),
+    }
+}
+
+/// Push the current branch to the one on origin that sync compares it with.
+///
+/// A plain `git push` can be configured to go to another remote, and fails when
+/// the branch tracks nothing, as after `git push origin main`.
+fn deliver(ctx: &Context) -> Result<()> {
+    let branch = current_branch(&ctx.store)?;
+    ctx.push_submodules(&ctx.store)?;
+    let refspec = format!("HEAD:refs/heads/{branch}");
+    let args = ["push", "--set-upstream", "origin", &refspec];
+    git::run(&args, &ctx.store)
+        .map_err(|e| HimitsuError::NotPushed(format!("{e}\n  Run `himitsu sync` again.")))?;
+    Ok(())
+}
+
+fn pull_and_push(
+    ctx: &Context,
+    project_path: Option<&str>,
+    prefer: Option<Side>,
+) -> Result<String> {
+    let cwd = &ctx.store;
+    let branch = current_branch(cwd)?;
+    let upstream = format!("origin/{branch}");
 
     // Pending changes (e.g. from a rekey that was interrupted) are synced like
     // any other local commit.
-    ctx.commit("himitsu sync: pending changes");
+    ctx.commit("himitsu sync: pending changes")?;
     git::run(&["fetch", "--quiet", "origin"], cwd)?;
+    let head = git::branch_tip(&branch, cwd)?;
 
     if git::run(&["rev-parse", "--verify", &upstream], cwd).is_err() {
         // An empty remote is seeded. On one that has other branches, ours would
@@ -147,45 +174,54 @@ pub fn sync_store(ctx: &Context, prefer: Option<Side>) -> Result<String> {
                 "origin has no branch named {branch}"
             )));
         }
-        let ahead = count("HEAD");
-        if ahead == 0 {
+        let Some(head) = head else {
             return Ok("skipped pull".to_string());
-        }
-        git::run(&["push", "--set-upstream", "origin", branch], cwd)?;
+        };
+        let ahead = git::count_commits(&head, cwd)?;
+        deliver(ctx)?;
         return Ok(format!("skipped pull, pushed {ahead} local commit(s)"));
     }
 
-    let unpushed = format!("{upstream}..HEAD");
-    let ahead = count(&unpushed);
-    match git::run(&["merge-base", "HEAD", &upstream], cwd) {
-        Ok(base) if ahead > 0 && count(&format!("HEAD..{upstream}")) > 0 => {
-            reapply_local_changes(ctx, base.trim(), &upstream, prefer)?;
+    let (ahead, behind) = match &head {
+        Some(head) => (
+            git::count_commits(&format!("{upstream}..{head}"), cwd)?,
+            git::count_commits(&format!("{head}..{upstream}"), cwd)?,
+        ),
+        None => (0, 0),
+    };
+    let Some(head) = head.filter(|_| ahead > 0 && behind > 0) else {
+        let args = [
+            "pull",
+            "--ff-only",
+            "--recurse-submodules",
+            "origin",
+            &branch,
+        ];
+        git::run(&args, cwd)?;
+        if ahead == 0 {
+            return Ok("pulled".to_string());
         }
+        deliver(ctx)?;
+        return Ok(format!("pulled, pushed {ahead} local commit(s)"));
+    };
+
+    if ahead == git::count_commits(&head, cwd)? {
         // Not created from this remote: only an unused store can take it over.
-        Err(_) if ahead > 0 => git::pull_or_checkout_origin(cwd)?,
-        _ => {
-            let args = [
-                "pull",
-                "--ff-only",
-                "--recurse-submodules",
-                "origin",
-                branch,
-            ];
-            git::run(&args, cwd)?;
-        }
-    }
-    // Without an upstream, as after `git push origin main`, every push fails.
-    if git::run(&["rev-parse", "--verify", "@{upstream}"], cwd).is_err() {
-        git::run(&["branch", "--set-upstream-to", &upstream], cwd)?;
-    }
-    if count(&unpushed) == 0 {
+        git::pull_or_checkout_origin(cwd)?;
         return Ok("pulled".to_string());
     }
-    ctx.push()?;
-    Ok(format!("pulled, pushed {ahead} local commit(s)"))
+    let base = git::run(&["merge-base", &head, &upstream], cwd)?;
+    reapply_local_changes(ctx, project_path, [base.trim(), &head, &upstream], prefer)?;
+    if git::count_commits(&format!("{upstream}..HEAD"), cwd)? == 0 {
+        return Ok("pulled".to_string());
+    }
+    deliver(ctx)?;
+    Ok(format!(
+        "pulled, re-applied and pushed {ahead} local commit(s)"
+    ))
 }
 
-/// Re-apply what `base..HEAD` changed on top of `upstream`, as one commit.
+/// Re-apply what `base..head` changed on top of `upstream`, as one commit.
 ///
 /// Git cannot merge secret files. A rekey rewrites all of them, so every edit
 /// made before pulling one conflicts, and resolving line by line can pair one
@@ -196,14 +232,13 @@ pub fn sync_store(ctx: &Context, prefer: Option<Side>) -> Result<String> {
 /// once it is complete: a conflict leaves the store and its commits as they were.
 fn reapply_local_changes(
     ctx: &Context,
-    base: &str,
-    upstream: &str,
+    project_path: Option<&str>,
+    [base, head, upstream]: [&str; 3],
     prefer: Option<Side>,
 ) -> Result<()> {
     let local = ctx.store.as_path();
-    let head = git::run(&["rev-parse", "HEAD"], local)?;
     let changed = git::run(
-        &["diff", "--name-only", "--no-renames", "-z", base, "HEAD"],
+        &["diff", "--name-only", "--no-renames", "-z", base, head],
         local,
     )?;
     let changed: Vec<&str> = changed.split_terminator('\0').collect();
@@ -225,24 +260,17 @@ fn reapply_local_changes(
             let dir = dir.to_string_lossy();
             git::run(&["worktree", "add", "--detach", &dir, rev], local)?;
         }
-        merge_paths(ctx, &before, &next, &changed, prefer)?;
+        merge_paths(ctx, project_path, &before, &next, &changed, prefer)?;
 
         git::run(&["add", "-A"], &next)?;
         if git::run(&["diff", "--cached", "--quiet"], &next).is_err() {
-            let range = format!("{base}..HEAD");
+            let range = format!("{base}..{head}");
             let subjects = git::run(&["log", "--reverse", "--format=- %s", &range], local)?;
             let message = format!("himitsu sync: re-apply local changes\n\n{subjects}");
             git::run(&["commit", "-m", &message], &next)?;
         }
         let merged = git::run(&["rev-parse", "HEAD"], &next)?;
-
-        // Another himitsu may have committed meanwhile; that must not be lost.
-        if git::run(&["rev-parse", "HEAD"], local)? != head {
-            return Err(HimitsuError::Git(
-                "the store changed during the sync; run it again".into(),
-            ));
-        }
-        git::run(&["reset", "--keep", merged.trim()], local)?;
+        git::move_branch(head, merged.trim(), local)?;
         git::run(&["submodule", "update", "--init", "--recursive"], local)?;
         Ok(())
     })();
@@ -255,12 +283,18 @@ fn reapply_local_changes(
 /// the remote's version. `before` is a checkout of the common ancestor.
 fn merge_paths(
     ctx: &Context,
+    project_path: Option<&str>,
     before: &Path,
     next: &Path,
     changed: &[&str],
     prefer: Option<Side>,
 ) -> Result<()> {
     let local = ctx.store.as_path();
+    let recipients = || {
+        let path = recipients_path(next, project_path)?;
+        age::collect_recipients(next, path.as_deref())
+    };
+    let theirs = recipients()?;
     let mut conflicts = Vec::new();
 
     for path in changed.iter().filter(|path| secret_name(path).is_none()) {
@@ -273,21 +307,35 @@ fn merge_paths(
         }
     }
 
-    // The recipients are settled now, so secrets can be encrypted to them.
-    let recipients = age::collect_recipients(next, ctx.recipients_path.as_deref())?;
+    // The recipients, and which folder lists them, are settled now. Secrets can
+    // be encrypted to them.
+    let recipients = recipients()?;
+    let recipients_moved = !recipients
+        .iter()
+        .map(ToString::to_string)
+        .eq(theirs.iter().map(ToString::to_string));
     let identities = ctx.load_identities()?;
     let value = |store: &Path, name: &str| match rekey::read_value(store, name, &identities) {
         Err(HimitsuError::SecretNotFound(_)) => Ok(None),
         value => value.map(Some),
     };
+    // An old store has `.age` files, which a rekey turns into `.yaml`.
+    let files = |store: &Path, name: &str| -> Result<_> {
+        let dir = store::secrets_dir(store);
+        let yaml = read_file(&dir.join(format!("{name}.yaml")))?;
+        Ok((yaml, read_file(&dir.join(format!("{name}.age")))?))
+    };
 
-    for path in changed {
-        let Some(name) = secret_name(path) else {
-            continue;
-        };
-        let mine = read_file(&local.join(path))?;
-        let theirs = read_file(&next.join(path))?;
-        let by_file = pick(&read_file(&before.join(path))?, &mine, &theirs);
+    let names: BTreeSet<&str> = changed
+        .iter()
+        .filter_map(|path| secret_name(path))
+        .collect();
+    for name in names {
+        let by_file = pick(
+            &files(before, name)?,
+            &files(local, name)?,
+            &files(next, name)?,
+        );
         let side = match by_file {
             Some(side) => side,
             None => {
@@ -302,20 +350,21 @@ fn merge_paths(
             }
         };
 
-        // Keep the winning file as it is where its history and recipients still
-        // hold. Otherwise write its value afresh on top of the remote's file:
-        // recipients may have been added or removed there since, and nothing a
-        // removed one can decrypt may be pushed.
-        let winner = if side == Side::Local { local } else { next };
-        let history_holds = side == Side::Remote || by_file.is_some();
-        if history_holds && rekey::is_current(winner, name, &recipients)? {
-            if side == Side::Local {
-                write_file(&next.join(path), mine)?;
-            }
-        } else if let Some(value) = value(winner, name)? {
+        // A local file is never copied. It can hold earlier values that were not
+        // pushed either, and nothing in it proves who can decrypt them. Its value
+        // is encrypted afresh instead, on top of the history the remote has.
+        let winner = match side {
+            Side::Local => local,
+            Side::Remote if recipients_moved => next,
+            Side::Remote => continue,
+        };
+        if let Some(value) = value(winner, name)? {
             rekey::write_value(next, name, value, &recipients)?;
         } else {
-            write_file(&next.join(path), None)?;
+            // In whichever format it is, or both.
+            while files(next, name)? != (None, None) {
+                store::delete_secret(next, name)?;
+            }
         }
     }
 
@@ -340,8 +389,9 @@ fn pick<T: PartialEq>(base: &T, local: &T, remote: &T) -> Option<Side> {
 
 /// The name of the secret stored at `path`, which is relative to the store.
 fn secret_name(path: &str) -> Option<&str> {
-    path.strip_prefix(".himitsu/secrets/")?
-        .strip_suffix(".yaml")
+    let file = path.strip_prefix(".himitsu/secrets/")?;
+    file.strip_suffix(".yaml")
+        .or_else(|| file.strip_suffix(".age"))
 }
 
 fn read_file(path: &Path) -> Result<Option<Vec<u8>>> {

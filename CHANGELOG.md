@@ -23,9 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - TUI new-secret form shows compact context hints on short terminals: existing paths matching the typed path, existing tags matching the typed tag with secret counts, per-step format guidance, and a step progress tracker
 
 ### Changed
-- Made `himitsu sync` pull-only by default; rekeying now requires `--rekey` and rewrites only recipient-drifted secrets, while `himitsu rekey --force` rewrites every matched secret
+- `himitsu sync` no longer rekeys by default. `--rekey` rewrites only recipient-drifted secrets, and `himitsu rekey --force` rewrites every matched secret
 - Made `himitsu sync` skip commit and push for a store whose pull fails, continuing with remaining stores instead
-- `himitsu sync` pushes every local commit the remote lacks, and exits non-zero when a store could not be synced
+- `himitsu sync` pushes every local commit the remote lacks, always to `origin`, and exits non-zero when a store could not be synced or the rekey it was asked for failed
 
 ### Deprecated
 - Proto fields `SecretEntry.environment`, `SecretEnvelope.environment`, `StoreManifest.environments`: marked `[deprecated = true]`. Writing these fields is disabled. A follow-up release will replace them with `reserved`. Rollback to a pre-migration binary is NOT supported once secrets have been re-encrypted by the new binary.
@@ -33,7 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - `himitsu exec --tag <TAG> -- <cmd>` no longer needs a ref. The tags alone select the secrets, the same as `tag:<TAG>`.
 - `himitsu sync` and the TUI's sync keep local edits when both sides have new commits. They used to give up, or leave the store in a half-finished rebase. Secrets are now compared by value, so an edit made before pulling a rekey survives and is encrypted for the current recipients. A secret whose value changed on both sides stops the sync; `--prefer local` or `--prefer remote` settles it.
-- `set`, `write`, `rekey` and every other mutation warn when their commit could not be pushed. `himitsu check` and the TUI header report such commits instead of "up to date" and "synced".
+- `set`, `write`, `rekey` and every other mutation warn when their change could not be committed or pushed. `himitsu check` and the TUI header report commits that were not pushed instead of "up to date" and "synced".
 - `himitsu remote add` and `himitsu init --name` no longer discard the unpushed commits of a store that is already checked out.
 - A secret records the recipients it was encrypted for. In a store with `recipients_path` set it recorded the keys in the default folder, so `himitsu rekey` could skip a secret that a removed recipient can still read. Run `himitsu rekey --force` once in such a store.
 - `himitsu join` now reads `key.pub`, so joining a store no longer requires the private key to be on disk.

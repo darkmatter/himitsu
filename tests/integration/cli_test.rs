@@ -3202,6 +3202,18 @@ impl Machine {
         self.0.path().join("state/stores/acme/vault")
     }
 
+    fn git(&self, args: &[&str]) {
+        self.run(&[&["git"], args].concat()).success();
+    }
+
+    /// The encrypted value of `path` as this checkout has it.
+    fn ciphertext(&self, path: &str) -> String {
+        let file = self.store().join(format!(".himitsu/secrets/{path}.yaml"));
+        let envelope = std::fs::read_to_string(file).unwrap();
+        let value = envelope.lines().find_map(|l| l.strip_prefix("value: "));
+        value.unwrap().to_string()
+    }
+
     fn public_key(&self) -> String {
         let key = std::fs::read_to_string(self.0.path().join("share/key.pub")).unwrap();
         key.trim().to_string()
@@ -3287,6 +3299,65 @@ fn sync_does_not_publish_edits_to_a_removed_recipient() {
 }
 
 #[test]
+fn sync_leaves_out_values_written_for_a_recipient_removed_since() {
+    let (bare, mac, other) = two_machines();
+    let key = Machine::new(&bare).public_key();
+    mac.run(&["recipient", "add", "retired", "--age-key", &key])
+        .success();
+    other.run(&["sync"]).success();
+    // Nothing the first machine does from here on is pushed.
+    other.run(&["set", "prod/OTHER", "x"]).success();
+
+    mac.run(&["set", "prod/API_KEY", "before"]).success();
+    let before = mac.ciphertext("prod/API_KEY");
+    mac.run(&["recipient", "rm", "retired"]).success();
+    mac.run(&["set", "prod/API_KEY", "after"]).success();
+    mac.run(&["sync"]).success();
+
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "after");
+    let file = other.store().join(".himitsu/secrets/prod/API_KEY.yaml");
+    assert!(
+        !std::fs::read_to_string(file).unwrap().contains(&before),
+        "the history has a value the removed recipient can decrypt"
+    );
+}
+
+#[test]
+fn sync_encrypts_for_the_recipients_folder_it_pulled() {
+    let (bare, mac, other) = two_machines();
+    let retired = Machine::new(&bare);
+    let key = retired.public_key();
+    other
+        .run(&["recipient", "add", "retired", "--age-key", &key])
+        .success();
+    other.run(&["rekey"]).success();
+    mac.run(&["sync"]).success();
+
+    // The team moves to a new folder without the retired key. The old folder
+    // stays behind and still lists it.
+    let himitsu = other.store().join(".himitsu");
+    std::fs::create_dir(himitsu.join("team")).unwrap();
+    for name in ["self.pub", "other.pub"] {
+        let from = himitsu.join("recipients").join(name);
+        std::fs::copy(from, himitsu.join("team").join(name)).unwrap();
+    }
+    std::fs::write(
+        himitsu.join("config.yaml"),
+        "recipients_path: .himitsu/team\n",
+    )
+    .unwrap();
+    other.run(&["rekey", "--force"]).success();
+
+    mac.run(&["set", "prod/API_KEY", "new"]).success();
+    mac.run(&["sync"]).success();
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "new");
+    retired.run(&["sync"]).success();
+    retired.run(&["read", "prod/API_KEY"]).failure();
+}
+
+#[test]
 fn rekey_shuts_out_a_recipient_removed_from_a_custom_folder() {
     let (bare, mac, _other) = two_machines();
     let retired = Machine::new(&bare);
@@ -3311,6 +3382,31 @@ fn rekey_shuts_out_a_recipient_removed_from_a_custom_folder() {
     mac.run(&["rekey"]).success();
     retired.run(&["sync"]).success();
     retired.run(&["read", "prod/API_KEY"]).failure();
+}
+
+#[test]
+fn sync_keeps_an_old_format_secret_deleted() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let (_bare, mac, other) = two_machines();
+    let secrets = mac.store().join(".himitsu/secrets/prod");
+    let value = mac.ciphertext("prod/API_KEY");
+    let value = value.strip_prefix("ENC[age,").unwrap();
+    let value = STANDARD.decode(value.strip_suffix(']').unwrap()).unwrap();
+    std::fs::write(secrets.join("OLD.age"), value).unwrap();
+    mac.run(&["sync"]).success();
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/OLD", "old");
+
+    // A rekey turns the file into `OLD.yaml` while the other machine deletes it.
+    other.run(&["rekey", "--force"]).success();
+    std::fs::remove_file(secrets.join("OLD.age")).unwrap();
+    mac.run(&["sync"]).success();
+
+    other.run(&["sync"]).success();
+    for machine in [&mac, &other] {
+        machine.run(&["read", "prod/OLD"]).failure();
+        machine.assert_reads("prod/API_KEY", "old");
+    }
 }
 
 #[test]
@@ -3362,6 +3458,55 @@ fn sync_pushes_commits_that_never_left_this_machine() {
     mac.run(&["sync"]).success();
     other.run(&["sync"]).success();
     other.assert_reads("prod/API_KEY", "new");
+}
+
+#[test]
+fn sync_delivers_to_origin_whatever_plain_git_push_is_set_to() {
+    let (_bare, mac, other) = two_machines();
+    let fork = TempDir::new().unwrap();
+    git_in(fork.path(), &["init", "--bare", "-b", "main"]);
+    let url = fork.path().to_string_lossy();
+    mac.git(&["remote", "add", "fork", &url]);
+    mac.git(&["config", "remote.pushDefault", "fork"]);
+
+    mac.run(&["set", "prod/API_KEY", "new", "--no-push"])
+        .success();
+    mac.run(&["sync"]).success();
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "new");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_change_git_refuses_to_commit_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_bare, mac, _other) = two_machines();
+    let hook = mac.store().join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    mac.run(&["set", "prod/API_KEY", "new"])
+        .success()
+        .stderr(predicate::str::contains("not committed"));
+    mac.run(&["sync"])
+        .failure()
+        .stderr(predicate::str::contains("not committed"));
+    mac.assert_reads("prod/API_KEY", "new");
+}
+
+#[test]
+fn sync_fails_when_the_rekey_it_was_asked_for_does() {
+    let (_bare, mac, other) = two_machines();
+    let key = mac.public_key();
+    other.run(&["recipient", "rm", "self"]).success();
+    other.run(&["rekey"]).success();
+    // Listed again, but not able to read anything until someone else rekeys.
+    other
+        .run(&["recipient", "add", "self", "--age-key", &key])
+        .success();
+    mac.run(&["sync"]).success();
+    mac.run(&["sync", "--rekey"]).failure();
 }
 
 #[test]

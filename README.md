@@ -610,8 +610,12 @@ himitsu sync --prefer local # settle a conflict by keeping your value (or `remot
 
 When both sides have new commits, your edits are re-applied on top of the
 remote's and encrypted for its current recipients, so an edit made before
-pulling someone's rekey is kept. If a secret's value was changed on both sides,
-sync changes nothing in that store and exits non-zero until you pass `--prefer`.
+pulling someone's rekey is kept. Only the value you ended with is sent, not the
+ones you wrote on the way there.
+
+If a secret's value was changed on both sides, sync stops and exits non-zero
+until you pass `--prefer`. Until then your secrets stay as they are and nothing
+is pushed, though changes you had not committed yet are now a local commit.
 
 Do not merge or rebase a store with plain git. Git merges ciphertext line by
 line, and under `pull.rebase` the "ours" in `git pull -X ours` is the *remote*
@@ -906,7 +910,8 @@ clean for you.
 - **Auto-commit on every mutation.** `set`, `write`, `rekey`, `import`,
   `recipient add/rm`, etc. each produce a commit (`himitsu: <action>`) on
   success or `himitsu: FAILED: <action>: <error>` on failure -- the working
-  tree is never left dirty.
+  tree is not left dirty. If Git refuses the commit, as a hook can, the command
+  warns, and `himitsu sync` fails until the change can be committed.
 - **Auto-push on success.** When the commit lands and a remote is
   configured, himitsu also runs `git push`. Pass `--no-push` on `set`,
   `write`, or `import` to skip the push (handy for batch loads); the next
