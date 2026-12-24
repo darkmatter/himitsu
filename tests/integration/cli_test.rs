@@ -3745,6 +3745,22 @@ fn sync_of_a_store_that_is_not_here_fails() {
         .stderr(predicate::str::contains("acme/missing"));
 }
 
+#[test]
+fn sync_does_not_bring_back_a_branch_deleted_on_origin() {
+    let (bare, mac, other) = two_machines();
+    other.run(&["set", "prod/OTHER", "x"]).success();
+    mac.git(&["fetch"]);
+    mac.run(&["set", "prod/API_KEY", "new"]).success();
+    git_in(bare.path(), &["branch", "-m", "main", "trunk"]);
+
+    mac.run(&["sync"])
+        .failure()
+        .stderr(predicate::str::contains("no branch named main"));
+    let branches = git_in(bare.path(), &["branch", "--format=%(refname:short)"]);
+    assert_eq!(String::from_utf8(branches.stdout).unwrap(), "trunk\n");
+    mac.assert_reads("prod/API_KEY", "new");
+}
+
 /// A change that himitsu does not make itself, to a file in the store.
 #[cfg(unix)]
 fn assert_sync_refuses(change: impl Fn(&Path)) {

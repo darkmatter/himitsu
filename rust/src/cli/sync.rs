@@ -159,13 +159,14 @@ fn pull_and_push(ctx: &Context, prefer: Option<Side>) -> Result<String> {
     // Pending changes (e.g. from a rekey that was interrupted) are synced like
     // any other local commit.
     ctx.commit("himitsu sync: pending changes")?;
-    git::run(&["fetch", "--quiet", "origin"], cwd)?;
+    // Without `--prune`, a branch that is gone from origin still seems to be there.
+    git::run(&["fetch", "--quiet", "--prune", "origin"], cwd)?;
     let head = git::branch_tip(&branch, cwd)?;
 
     if git::run(&["rev-parse", "--verify", &upstream], cwd).is_err() {
         // An empty remote is seeded. On one that has other branches, ours would
         // be a branch nobody pulls.
-        if !git::run(&["for-each-ref", "refs/remotes/origin"], cwd)?.is_empty() {
+        if !git::run(&["ls-remote", "--heads", "origin"], cwd)?.is_empty() {
             return Err(HimitsuError::Git(format!(
                 "origin has no branch named {branch}"
             )));
