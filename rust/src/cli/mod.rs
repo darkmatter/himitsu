@@ -169,54 +169,62 @@ impl Context {
 
     /// Stage `.himitsu/` and commit if there are staged changes.
     ///
-    /// Returns `true` when a parent commit was created. Best-effort: missing
-    /// git repo or clean tree yields `false` without erroring.
+    /// Returns whether a parent commit was created: a missing git repo or a
+    /// clean tree has nothing to commit. An error means that something exists
+    /// only in the working tree, though the rest was still committed. Callers
+    /// must show it, like one from [`Self::push`].
     ///
     /// Submodules are committed first so the parent's pointer-bump references
     /// a real commit on the submodule side. Without this, a write to a path
     /// inside a submodule would strand the file — submodule dirty, parent
     /// clean, nothing to push.
-    pub fn commit(&self, message: &str) -> bool {
+    pub fn commit(&self, message: &str) -> Result<bool> {
         let Some(git_root) = self.git_root() else {
-            return false;
+            return Ok(false);
         };
 
+        let mut left_behind = None;
         for sm in crate::git::list_submodules(&git_root) {
-            let status = self
+            let status = self.git.run(&["status", "--porcelain"], &sm);
+            if status.as_ref().is_ok_and(|s| s.trim().is_empty()) {
+                continue;
+            }
+            let committed = status
+                .and_then(|_| self.git.ensure_on_branch(&sm))
+                .and_then(|()| self.commit_all(&sm, ".", message));
+            if let Err(e) = committed {
+                left_behind.get_or_insert(format!("submodule at {}: {e}", sm.display()));
+            }
+        }
+        let committed = self
+            .commit_all(&git_root, ".himitsu", message)
+            .map_err(|e| HimitsuError::NotCommitted(e.to_string()))?;
+        match left_behind {
+            Some(why) => Err(HimitsuError::NotCommitted(why)),
+            None => Ok(committed),
+        }
+    }
+
+    /// Commit whatever has changed under `path`, along with what is staged.
+    fn commit_all(&self, repo: &std::path::Path, path: &str, message: &str) -> Result<bool> {
+        // `git add` fails on a path that has no files yet.
+        let changed = self.git.run(&["status", "--porcelain", "--", path], repo)?;
+        if !changed.trim().is_empty() {
+            self.git.run(&["add", "--all", "--", path], repo)?;
+        }
+        if self.git.run(&["diff", "--cached", "--quiet"], repo).is_ok() {
+            return Ok(false);
+        }
+        if let Err(e) = self.git.run(&["commit", "-m", message], repo) {
+            // Nothing is left when another himitsu has just committed it.
+            let is_left = self
                 .git
-                .run(&["status", "--porcelain"], &sm)
-                .unwrap_or_default();
-            if status.trim().is_empty() {
-                continue;
-            }
-            if let Err(e) = self.git.ensure_on_branch(&sm) {
-                eprintln!(
-                    "warning: submodule at {} can't commit: {e}\n  \
-                     working tree left dirty — resolve manually.",
-                    sm.display()
-                );
-                continue;
-            }
-            let _ = self.git.run(&["add", "-A"], &sm);
-            if self.git.run(&["diff", "--cached", "--quiet"], &sm).is_err() {
-                let _ = self.git.run(&["commit", "-m", message], &sm);
-                debug!("committed in submodule {}: {message}", sm.display());
-            }
+                .run(&["diff", "--cached", "--quiet"], repo)
+                .is_err();
+            return if is_left { Err(e) } else { Ok(false) };
         }
-
-        let _ = self.git.run(&["add", ".himitsu"], &git_root);
-
-        if self
-            .git
-            .run(&["diff", "--cached", "--quiet"], &git_root)
-            .is_err()
-        {
-            let _ = self.git.run(&["commit", "-m", message], &git_root);
-            debug!("committed: {message}");
-            true
-        } else {
-            false
-        }
+        debug!("committed in {}: {message}", repo.display());
+        Ok(true)
     }
 
     /// Fetch from `origin` and fast-forward `pull` the store's working tree.
@@ -262,13 +270,30 @@ impl Context {
         let Some(git_root) = self.git_root() else {
             return Ok(());
         };
+        self.push_submodules(&git_root)?;
+        if !self.git.has_any_remote(&git_root) {
+            return Err(HimitsuError::NotPushed(format!(
+                "store at {} has no git remote.\n  \
+                 Add one with: himitsu git remote add origin <url>",
+                git_root.display()
+            )));
+        }
+        self.git.push(&git_root).map_err(|e| {
+            HimitsuError::NotPushed(format!("{e}\n  Run `himitsu sync` to deliver it."))
+        })?;
+        debug!("pushed to remote");
+        Ok(())
+    }
 
-        // Push submodules first. If any fail, hold back the parent push —
-        // otherwise the parent's pointer would reference a commit that
-        // doesn't exist on the submodule's remote, leaving a fresh clone
-        // with a dangling ref. Next invocation will retry.
+    /// Push the commits that the store's submodules hold.
+    ///
+    /// If any fail, the parent push must be held back — otherwise the parent's
+    /// pointer would reference a commit that doesn't exist on the submodule's
+    /// remote, leaving a fresh clone with a dangling ref. Next invocation will
+    /// retry.
+    pub(super) fn push_submodules(&self, git_root: &std::path::Path) -> Result<()> {
         let mut submodule_push_failed = false;
-        for sm in crate::git::list_submodules(&git_root) {
+        for sm in crate::git::list_submodules(git_root) {
             if !self.git.has_any_remote(&sm) {
                 eprintln!(
                     "warning: submodule at {} has no git remote — commit landed locally only.",
@@ -297,18 +322,6 @@ impl Context {
                 "a submodule has to be pushed first".into(),
             ));
         }
-
-        if !self.git.has_any_remote(&git_root) {
-            return Err(HimitsuError::NotPushed(format!(
-                "store at {} has no git remote.\n  \
-                 Add one with: himitsu git remote add origin <url>",
-                git_root.display()
-            )));
-        }
-        self.git.push(&git_root).map_err(|e| {
-            HimitsuError::NotPushed(format!("{e}\n  Run `himitsu sync` to deliver it."))
-        })?;
-        debug!("pushed to remote");
         Ok(())
     }
 }
@@ -1270,7 +1283,7 @@ mod tests {
         let parent_head_before = crate::git::run(&["rev-parse", "HEAD"], &local).unwrap();
         let sub_head_before = crate::git::run(&["rev-parse", "HEAD"], &sub_path).unwrap();
 
-        let committed = ctx_for(&local).commit("himitsu: set env/FOO");
+        let committed = ctx_for(&local).commit("himitsu: set env/FOO").unwrap();
         assert!(committed, "parent should commit the pointer bump");
 
         let sub_head_after = crate::git::run(&["rev-parse", "HEAD"], &sub_path).unwrap();
@@ -1297,7 +1310,7 @@ mod tests {
         std::fs::write(sub_path.join("env/FOO.age"), "ciphertext").unwrap();
 
         let ctx = ctx_for(&local);
-        ctx.commit("himitsu: set env/FOO");
+        ctx.commit("himitsu: set env/FOO").unwrap();
         ctx.push().unwrap();
 
         // Verify by cloning the sub remote fresh and checking the file lands.

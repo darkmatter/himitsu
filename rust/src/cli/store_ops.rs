@@ -30,14 +30,15 @@ use crate::proto::SecretValue;
 /// the `FAILED:` prefix recording what happened). Pushes and refreshes the
 /// completions cache only on success.
 ///
-/// The returned error is the push's alone: the mutation is committed either way.
+/// The returned error is not the mutation's own. It says that the change stopped
+/// short of the remote: it is not committed, or not pushed.
 pub fn finalize<T>(ctx: &Context, msg: &str, no_push: bool, result: &Result<T>) -> Result<()> {
     let final_msg = match result {
         Ok(_) => format!("himitsu: {msg}"),
         Err(e) => format!("himitsu: FAILED: {msg}: {e}"),
     };
     let committed = ctx.commit(&final_msg);
-    let pushed = if result.is_ok() && committed && !no_push {
+    let pushed = if result.is_ok() && !no_push && !matches!(committed, Ok(false)) {
         ctx.push()
     } else {
         Ok(())
@@ -47,7 +48,7 @@ pub fn finalize<T>(ctx: &Context, msg: &str, no_push: bool, result: &Result<T>) 
     if result.is_ok() && !ctx.store.as_os_str().is_empty() {
         let _ = crate::completions_cache::refresh_store(&ctx.state_dir, &ctx.store);
     }
-    pushed
+    committed.and(pushed)
 }
 
 /// Run `mutation` under the chain: the mutation body executes, then
@@ -59,7 +60,7 @@ pub fn run_mutation<T>(
     mutation: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
     let result = mutation();
-    // Cores stay silent; the TUI's store-health pill shows unpushed commits.
+    // Cores stay silent; the TUI's store-health pill shows what is left behind.
     if let Err(e) = finalize(ctx, msg, no_push, &result) {
         tracing::debug!("{e}");
     }

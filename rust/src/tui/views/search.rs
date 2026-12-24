@@ -842,15 +842,15 @@ impl SearchView {
     }
 
     fn run_sync(&mut self) -> SearchAction {
-        use crate::cli::{store_ops, sync};
-
-        let ctx = self.active_context();
-        let synced = sync::sync_store(ctx, None)
-            .and_then(|summary| Ok((summary, store_ops::rekey(ctx, None)?)));
+        let synced = crate::cli::sync::sync_and_rekey(&mut self.ctx, None);
+        if self.ctx.store == self.invocation_store {
+            self.invocation_recipients
+                .clone_from(&self.ctx.recipients_path);
+        }
         self.recollect();
         self.health = check_store_health(self.active_context());
         match synced {
-            Ok((summary, n)) => SearchAction::Synced(format!("{summary}, {n} secret(s) rekeyed")),
+            Ok(summary) => SearchAction::Synced(summary),
             Err(e) => SearchAction::CommandFailed(format!("sync failed: {e}")),
         }
     }

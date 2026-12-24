@@ -64,13 +64,17 @@ pub enum HimitsuError {
     #[error("git error: {0}")]
     Git(String),
 
+    /// Changes that exist only in the store's working tree.
+    #[error("saved but not committed: {0}")]
+    NotCommitted(String),
+
     /// Commits that exist only in the local checkout.
     #[error("committed locally but not pushed: {0}")]
     NotPushed(String),
 
     /// Secrets (or store files) that changed both here and on the remote.
     #[error(
-        "changed both here and on the remote: {}. Nothing was synced; \
+        "changed both here and on the remote: {}. Nothing was merged or pushed; \
          keep one side with `himitsu sync --prefer local` or `--prefer remote`",
         .0.join(", ")
     )]
