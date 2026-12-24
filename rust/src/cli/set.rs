@@ -143,7 +143,10 @@ pub(super) fn encrypt_and_write(ctx: &Context, path: &str, sv: &SecretValue) -> 
         (ctx.store.clone(), path, ctx.recipients_path.as_deref())
     };
 
-    let recipients = age::collect_recipients(&effective_store, recipients_path_override)?;
+    // Outside of a project, a secret that is for one stays with it.
+    let meta = store::read_secret_meta(&effective_store, &secret_path)?;
+    let project_path = recipients_path_override.or(meta.project_recipients_path.as_deref());
+    let recipients = age::collect_recipients(&effective_store, project_path)?;
     if recipients.is_empty() {
         return Err(HimitsuError::Recipient(
             "no recipients found; run `himitsu init` or add recipients first".into(),
@@ -157,7 +160,7 @@ pub(super) fn encrypt_and_write(ctx: &Context, path: &str, sv: &SecretValue) -> 
         &secret_path,
         &ciphertext,
         &recipients,
-        recipients_path_override,
+        project_path,
     )?;
 
     Ok(secret_path)
