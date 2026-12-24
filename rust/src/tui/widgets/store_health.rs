@@ -17,6 +17,8 @@ pub enum StoreHealth {
     Synced,
     /// Local checkout is behind its remote by N commit(s).
     Behind(u32),
+    /// Local checkout has N commit(s) its remote lacks.
+    Unpushed(u32),
     /// Working tree has uncommitted local changes.
     Dirty,
     /// Both behind remote AND has local changes.
@@ -39,6 +41,7 @@ pub fn render_health_pill(label: &str, health: &StoreHealth) -> Vec<Span<'static
     let (status, color) = match health {
         StoreHealth::Synced => ("synced".to_string(), theme::success()),
         StoreHealth::Behind(n) => (format!("{n} behind"), theme::warning()),
+        StoreHealth::Unpushed(n) => (format!("{n} not pushed"), theme::warning()),
         StoreHealth::Dirty => ("dirty".to_string(), theme::danger()),
         StoreHealth::BehindAndDirty(n) => (format!("{n} behind + dirty"), theme::danger()),
         StoreHealth::NotGit => ("not a git repo".to_string(), theme::warning()),
@@ -115,14 +118,14 @@ pub fn check_store_health(ctx: &Context) -> StoreHealth {
         return StoreHealth::NotPushed;
     }
 
-    // Behind count
-    let behind: u32 = git::run(
-        &["rev-list", "--count", &format!("HEAD..{remote_ref}")],
-        store_path,
-    )
-    .ok()
-    .and_then(|s| s.trim().parse().ok())
-    .unwrap_or(0);
+    let count = |range: String| -> u32 {
+        git::run(&["rev-list", "--count", &range], store_path)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    let behind = count(format!("HEAD..{remote_ref}"));
+    let unpushed = count(format!("{remote_ref}..HEAD"));
 
     // Dirty working tree
     let dirty = git::run(&["status", "--short"], store_path)
@@ -133,6 +136,7 @@ pub fn check_store_health(ctx: &Context) -> StoreHealth {
         (true, true) => StoreHealth::BehindAndDirty(behind),
         (true, false) => StoreHealth::Behind(behind),
         (false, true) => StoreHealth::Dirty,
+        (false, false) if unpushed > 0 => StoreHealth::Unpushed(unpushed),
         (false, false) => StoreHealth::Synced,
     }
 }

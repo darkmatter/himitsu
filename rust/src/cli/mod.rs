@@ -253,16 +253,14 @@ impl Context {
         }
     }
 
-    /// Push the store's git repo to its remote. Best-effort: failures are
-    /// logged at debug and discarded (offline, auth issues, etc.).
+    /// Push the store's commits to its remote.
     ///
-    /// Special case: when the store has *no* remote configured at all, emit a
-    /// one-shot stderr warning instead of a silent debug log. Otherwise
-    /// every mutation appears to succeed while commits accumulate locally
-    /// forever — the exact failure mode this dispatcher is meant to prevent.
-    pub fn push(&self) {
+    /// An error means they exist only locally: no remote is configured, it is
+    /// out of reach, or it has commits this store lacks. Callers must show it.
+    /// A mutation that looks delivered but is not is how edits get lost.
+    pub fn push(&self) -> Result<()> {
         let Some(git_root) = self.git_root() else {
-            return;
+            return Ok(());
         };
 
         // Push submodules first. If any fail, hold back the parent push —
@@ -295,28 +293,23 @@ impl Context {
             }
         }
         if submodule_push_failed {
-            return;
+            return Err(HimitsuError::NotPushed(
+                "a submodule has to be pushed first".into(),
+            ));
         }
 
         if !self.git.has_any_remote(&git_root) {
-            eprintln!(
-                "warning: store at {} has no git remote — commit landed locally only.\n  \
+            return Err(HimitsuError::NotPushed(format!(
+                "store at {} has no git remote.\n  \
                  Add one with: himitsu git remote add origin <url>",
                 git_root.display()
-            );
-            return;
+            )));
         }
-        match self.git.push(&git_root) {
-            Ok(_) => debug!("pushed to remote"),
-            Err(e) => debug!("push skipped: {e}"),
-        }
-    }
-
-    /// Back-compat shim: commit and push in one step on the success path.
-    /// Prefer `commit` + `push` directly so failure paths can still commit.
-    pub fn commit_and_push(&self, message: &str) {
-        self.commit(message);
-        self.push();
+        self.git.push(&git_root).map_err(|e| {
+            HimitsuError::NotPushed(format!("{e}\n  Run `himitsu sync` to deliver it."))
+        })?;
+        debug!("pushed to remote");
+        Ok(())
     }
 }
 
@@ -750,8 +743,10 @@ impl Cli {
         // `store_ops` so the CLI dispatcher and the TUI's mutation cores
         // can't drift. One finalize per command keeps batch commands
         // (e.g. `import`) a single commit.
-        if let Some(msg) = mutation_msg {
-            store_ops::finalize(&ctx, &msg, no_push, &result);
+        if let Some(msg) = mutation_msg
+            && let Err(e) = store_ops::finalize(&ctx, &msg, no_push, &result)
+        {
+            eprintln!("warning: {e}");
         }
 
         result
@@ -1303,7 +1298,7 @@ mod tests {
 
         let ctx = ctx_for(&local);
         ctx.commit("himitsu: set env/FOO");
-        ctx.push();
+        ctx.push().unwrap();
 
         // Verify by cloning the sub remote fresh and checking the file lands.
         let verify = root.path().join("verify-sub");

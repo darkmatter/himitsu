@@ -26,9 +26,14 @@ use crate::error::{HimitsuError, Result};
 ///   * Stalled SSH/HTTPS fetches can prompt for credentials over the TTY.
 ///     `GIT_TERMINAL_PROMPT=0` + an `echo` askpass make those fail fast
 ///     instead of blocking.
+///
+/// Git's advice for diverged branches is turned off as well: it recommends a
+/// plain `git pull` or `git rebase`, which can drop or corrupt secrets.
 fn git_command(args: &[&str], cwd: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+        .args(["-c", "advice.diverging=false"])
+        .args(["-c", "advice.pushUpdateRejected=false"])
         .args(args)
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")

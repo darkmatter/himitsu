@@ -683,7 +683,8 @@ himitsu git --all status       # all stores
 ### `himitsu check [store]`
 
 Verify that known store checkouts are up to date with their remotes. Exits
-non-zero when a checked store is behind its remote tracking branch.
+non-zero when a checked store is behind its remote tracking branch. Commits that
+were never pushed are reported too.
 
 ```bash
 himitsu check
@@ -898,7 +899,9 @@ clean for you.
 - **Auto-push on success.** When the commit lands and a remote is
   configured, himitsu also runs `git push`. Pass `--no-push` on `set`,
   `write`, or `import` to skip the push (handy for batch loads); the next
-  mutation without `--no-push` will flush everything.
+  mutation without `--no-push` will flush everything. If the push fails, the
+  command still succeeds and prints a warning: the commit exists only on this
+  machine until `himitsu sync` delivers it.
 - **Explicit rekey.** `himitsu sync` pulls only. Pass `--rekey` after a
   recipient or policy change; it rewrites only secrets with recipient drift.
   `himitsu rekey --force` intentionally rewrites every matched secret.
@@ -913,6 +916,7 @@ the following states:
 |----------------|----------------------------------------------------------------------|
 | `synced`       | Local checkout matches the remote tracking branch.                   |
 | `behind N`     | Tracking branch is ahead of local by N commits -- run `himitsu sync`.|
+| `N not pushed` | Local has N commits the remote lacks -- run `himitsu sync`.          |
 | `dirty`        | Working tree has uncommitted changes (rare; usually a manual edit).  |
 | `behind+dirty` | Both behind remote AND has local changes.                            |
 | `no remote`    | Repo exists but no remote -- run `himitsu remote add <slug>`.        |

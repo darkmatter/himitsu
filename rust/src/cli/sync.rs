@@ -96,8 +96,10 @@ pub fn run(args: SyncArgs, ctx: &Context) -> Result<()> {
         // Commit any rekeyed files and push everything (including pre-existing
         // pending changes from above) so the working tree ends clean.
         let rekey_committed = store_ctx.commit(&format!("himitsu sync: rekey in {slug}"));
-        if pre_committed || rekey_committed {
-            store_ctx.push();
+        if (pre_committed || rekey_committed)
+            && let Err(e) = store_ctx.push()
+        {
+            eprintln!("warning: {e}");
         }
 
         let pull_label = if pulled { "pulled" } else { "skipped pull" };

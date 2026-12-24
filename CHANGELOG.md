@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `himitsu exec --tag <TAG> -- <cmd>` no longer needs a ref. The tags alone select the secrets, the same as `tag:<TAG>`.
+- `set`, `write`, `rekey` and every other mutation warn when their commit could not be pushed. `himitsu check` and the TUI header report such commits instead of "up to date" and "synced".
 - `himitsu join` now reads `key.pub`, so joining a store no longer requires the private key to be on disk.
 - `himitsu exec` now correctly exits 1 when a selector matches no secrets.
 - All secret-path subcommands (`get`, `read`, `set`, `write`, `ls`, `rekey`, `exec`) now emit `himitsu __complete-paths --fuzzy` in generated shell completions; previously `exec` was explicitly excluded from fuzzy matching
