@@ -703,9 +703,12 @@ impl Cli {
         // Pre-dispatch: when `auto_pull` is on, fetch + fast-forward the
         // resolved store so reads see latest state and writes can't fast-fail
         // a push because of a remote-side commit. Only fires for store-
-        // touching commands; init/version/completions etc. skip.
+        // touching commands; init/version/completions etc. skip. So does sync:
+        // it pulls by itself, and only from origin. It would push what came from
+        // another upstream there.
         if !ctx.store.as_os_str().is_empty()
             && init::store_exists(&ctx.store)
+            && !matches!(&command, Command::Sync(_))
             && crate::config::auto_pull_enabled()
         {
             ctx.pull_if_remote();

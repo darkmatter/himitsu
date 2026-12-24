@@ -170,7 +170,8 @@ pub fn move_branch(from: &str, to: &str, cwd: &Path) -> Result<()> {
 /// the store is still as himitsu created it.
 pub fn pull_or_checkout_origin(cwd: &Path) -> Result<()> {
     run(&["fetch", "--quiet", "origin"], cwd)?;
-    if run(&["pull", "--ff-only", "--recurse-submodules"], cwd).is_ok() {
+    let pull = ["pull", "--ff-only", "--recurse-submodules", "origin"];
+    if run(&pull, cwd).is_ok() {
         return Ok(());
     }
 
