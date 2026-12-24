@@ -4209,6 +4209,23 @@ fn a_submodule_that_was_only_pushed_to_a_fork_holds_back_the_store() {
 }
 
 #[test]
+fn a_submodule_commit_on_no_branch_holds_back_the_store() {
+    let (bare, mac, other) = two_machines();
+    let path = ".himitsu/secrets/shared";
+    let _shared = submodule_that_moved_on(&mac, &other, path);
+    let recorded = || git_in(bare.path(), &["rev-parse", &format!("main:{path}")]).stdout;
+    let before = recorded();
+
+    mac.git(&["-C", path, "checkout", "--detach"]);
+    std::fs::write(mac.store().join(path).join("note"), "three").unwrap();
+    mac.git(&["-C", path, "commit", "-am", "three"]);
+    for args in [&["set", "prod/API_KEY", "new"][..], &["sync"]] {
+        mac.run(args).stderr(predicate::str::contains("not pushed"));
+        assert_eq!(recorded(), before);
+    }
+}
+
+#[test]
 fn a_submodule_that_could_not_be_updated_is_not_taken_back() {
     let (bare, mac, other) = two_machines();
     let shared = submodule_that_moved_on(&mac, &other, ".himitsu/shared");

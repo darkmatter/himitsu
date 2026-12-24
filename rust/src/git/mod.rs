@@ -119,8 +119,11 @@ pub fn commit(cwd: &Path, message: &str) -> Result<String> {
 
 /// Push to the remote origin.
 pub fn push(cwd: &Path) -> Result<String> {
-    run(&["push"], cwd)
+    run(&["push", CHECK_SUBMODULES], cwd)
 }
+
+/// Makes a push fail if it has a submodule's commit that no remote of it has.
+const CHECK_SUBMODULES: &str = "--recurse-submodules=check";
 
 /// How many commits `range` spans.
 pub fn count_commits(range: &str, cwd: &Path) -> Result<usize> {
@@ -189,7 +192,8 @@ pub fn push_branch(branch: &str, cwd: &Path) -> Result<()> {
     }
     let expected = format!("--force-with-lease=refs/heads/{branch}:{last}");
     let refspec = format!("{head}:refs/heads/{branch}");
-    run(&["push", &expected, "origin", &refspec], cwd)?;
+    let args = ["push", CHECK_SUBMODULES, &expected, "origin", &refspec];
+    run(&args, cwd)?;
     // So that a plain `git push` goes there too. The commits are there either way.
     let _ = run(&["branch", "--set-upstream-to", &origin_ref], cwd);
     Ok(())
