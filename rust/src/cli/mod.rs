@@ -60,11 +60,9 @@ pub struct Context {
     pub state_dir: PathBuf,
     /// Resolved store checkout path (may be empty if no store needed).
     pub store: PathBuf,
-    /// Optional override for the recipients directory within `store`.
-    ///
-    /// Loaded from the store-internal `.himitsu/config.yaml` first, then
-    /// from the project-level `himitsu.yaml` `store.recipients_path` field.
-    /// When `None`, the default `.himitsu/recipients/` layout is used.
+    /// The recipients directory within `store` that the project in use sets,
+    /// if there is one and it sets one. The store's own config wins over it:
+    /// see [`crate::remote::store::recipients_dir_with_override`].
     pub recipients_path: Option<String>,
     /// Where the age private key lives. Resolved from `Config.key_provider`
     /// at dispatcher boot so callers don't each re-read the config.
@@ -102,16 +100,6 @@ impl Context {
         };
         let _ = self.project_config_cell.set(loaded.clone());
         Ok(loaded)
-    }
-
-    /// The recipients folder that a project selected with `--project` sets. It
-    /// applies while the store sets none of its own.
-    pub fn project_recipients_path(&self) -> Result<Option<String>> {
-        if self.project_root.is_none() {
-            return Ok(None);
-        }
-        let config = self.project_config()?;
-        Ok(config.and_then(|(config, _)| config.recipients_path))
     }
 }
 
@@ -678,12 +666,11 @@ impl Cli {
             init::ensure_default_origin(&store, &state_dir.join("stores"));
         }
 
-        // One cell for the whole invocation: the recipients override may load
+        // One cell for the whole invocation: the recipients directory may load
         // the project config during construction (project mode); seeding the
         // cell there means `ctx.project_config()` never re-reads it.
         let project_config_cell = ProjectConfigCell::default();
-        let recipients_path =
-            load_recipients_path_override(&store, &selector, &project_config_cell);
+        let recipients_path = project_recipients_path(&selector, &project_config_cell);
         let key_provider = crate::config::Config::load(&crate::config::config_path())
             .map(|c| c.key_provider)
             .unwrap_or_default();
@@ -800,9 +787,6 @@ impl Cli {
         // than erroring out. Bare-TUI launch uses Global context — explicit
         // project mode is reserved for the parent epic's context chooser.
         let store = crate::config::resolve_store(None).unwrap_or_default();
-        let project_config_cell = ProjectConfigCell::default();
-        let recipients_path =
-            load_recipients_path_override(&store, &ContextSelector::Global, &project_config_cell);
         let key_provider = crate::config::Config::load(&crate::config::config_path())
             .map(|c| c.key_provider)
             .unwrap_or_default();
@@ -811,11 +795,11 @@ impl Cli {
             data_dir,
             state_dir,
             store,
-            recipients_path,
+            recipients_path: None,
             key_provider,
             project_root: None,
             git: Arc::new(crate::git::CliGitAdapter),
-            project_config_cell,
+            project_config_cell: ProjectConfigCell::default(),
         };
         crate::tui::run(&ctx)
     }
@@ -927,42 +911,20 @@ fn prompt_to_create_store(store: &Path, data_dir: &Path, state_dir: &Path) -> Re
 
 // ── Context helpers ──────────────────────────────────────────────────────────
 
-/// Determine the recipients directory override for a resolved store.
-///
-/// Resolution order (first `Some` wins):
-/// 1. Store-internal `.himitsu/config.yaml` → `recipients_path`
-/// 2. Project config from the active selector (only consulted in
-///    [`ContextSelector::Project`]) → `recipients_path`
-/// 3. `None` → use default `.himitsu/recipients/` layout
-fn load_recipients_path_override(
-    store: &std::path::Path,
+/// The recipients directory that the project in use sets. Only
+/// [`ContextSelector::Project`] puts one in use.
+fn project_recipients_path(
     selector: &ContextSelector,
     project_config_cell: &ProjectConfigCell,
 ) -> Option<String> {
-    if store.as_os_str().is_empty() {
+    let ContextSelector::Project(root) = selector else {
         return None;
-    }
-
-    if let Ok(cfg) = crate::remote::store::load_store_config(store)
-        && cfg.recipients_path.is_some()
-    {
-        return cfg.recipients_path;
-    }
-
-    if let ContextSelector::Project(root) = selector
-        && let Ok(loaded) = crate::config::load_project_config_from(root)
-    {
-        // Seed the invocation's memo so `Context::project_config()`
-        // doesn't re-read (or re-warn about) the same file.
-        let _ = project_config_cell.set(loaded.clone());
-        if let Some((project_cfg, _)) = loaded
-            && project_cfg.recipients_path.is_some()
-        {
-            return project_cfg.recipients_path;
-        }
-    }
-
-    None
+    };
+    let loaded = crate::config::load_project_config_from(root).ok()?;
+    // Seed the invocation's memo so `Context::project_config()`
+    // doesn't re-read (or re-warn about) the same file.
+    let _ = project_config_cell.set(loaded.clone());
+    loaded?.0.recipients_path
 }
 
 #[cfg(test)]

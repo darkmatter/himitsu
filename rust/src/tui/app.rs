@@ -139,18 +139,6 @@ impl App {
         }
     }
 
-    /// A sync can bring in another recipients folder. Screens opened later
-    /// start from `self.ctx`, so it has to know.
-    fn adopt_recipients_path(&mut self) {
-        if let View::Search(search) = &self.view
-            && search.active_context().store == self.ctx.store
-        {
-            self.ctx
-                .recipients_path
-                .clone_from(&search.active_context().recipients_path);
-        }
-    }
-
     fn subview_context(&self) -> &Context {
         self.subview_store.as_ref().unwrap_or(&self.ctx)
     }
@@ -394,9 +382,7 @@ impl App {
                     && !search.restore_store(&path)
                 {
                     // The picker also accepts paths outside the registered checkouts.
-                    self.ctx.recipients_path = crate::remote::store::load_store_config(&path)
-                        .ok()
-                        .and_then(|cfg| cfg.recipients_path);
+                    self.ctx.recipients_path = None;
                     self.ctx.store = path;
                     let mut view = SearchView::new(&self.ctx);
                     view.set_theme_names(self.theme_names.clone());
@@ -415,7 +401,6 @@ impl App {
                 self.push_toast(msg, ToastKind::Error);
             }
             SearchAction::Synced(msg) => {
-                self.adopt_recipients_path();
                 self.push_toast(msg, ToastKind::Success);
             }
             SearchAction::Rekeyed(msg) => {
@@ -425,7 +410,6 @@ impl App {
                 self.push_toast(msg, ToastKind::Success);
             }
             SearchAction::CommandFailed(msg) => {
-                self.adopt_recipients_path();
                 self.push_toast(msg, ToastKind::Error);
             }
             SearchAction::CommandHint(msg) => {

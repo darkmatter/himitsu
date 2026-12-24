@@ -745,7 +745,6 @@ mod tests {
         std::fs::write(default.join("outsider.pub"), &outsider).unwrap();
         let config = ".himitsu/config.yaml";
         std::fs::write(fx.alpha_path.join(config), "recipients_path: ops\n").unwrap();
-        fx.ctx.recipients_path = Some("ops".into());
 
         let other = share_alpha(&fx);
         git(&["rm", config], &other);

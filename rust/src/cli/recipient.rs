@@ -107,7 +107,7 @@ pub struct RecipientEntry {
 /// List recipients in the current store, sorted by name. Live read — no
 /// caching — so the TUI always reflects the on-disk state.
 pub fn list_recipients(ctx: &Context) -> Result<Vec<RecipientEntry>> {
-    let recipients_dir = flat_recipients_dir(ctx);
+    let recipients_dir = flat_recipients_dir(ctx)?;
     if !recipients_dir.exists() {
         return Ok(Vec::new());
     }
@@ -163,7 +163,7 @@ fn add(
             "either --self or --age-key must be provided".into(),
         ));
     }
-    let pub_file = flat_recipients_dir(ctx).join(format!("{name}.pub"));
+    let pub_file = flat_recipients_dir(ctx)?.join(format!("{name}.pub"));
     if pub_file.exists() {
         return Err(HimitsuError::Recipient(format!(
             "recipient '{name}' already exists at {}",
@@ -224,7 +224,7 @@ pub(super) fn add_core(
         }
     };
 
-    let recipients_dir = flat_recipients_dir(ctx);
+    let recipients_dir = flat_recipients_dir(ctx)?;
     std::fs::create_dir_all(&recipients_dir)?;
 
     let pub_file = recipients_dir.join(format!("{name}.pub"));
@@ -285,7 +285,7 @@ fn rm(ctx: &Context, name: &str) -> Result<()> {
 /// Silent mutation core for removing a recipient. Deletes the `.pub` and any
 /// sidecar. Does NOT print — callers own presentation.
 pub(super) fn rm_core(ctx: &Context, name: &str) -> Result<()> {
-    let recipients_dir = flat_recipients_dir(ctx);
+    let recipients_dir = flat_recipients_dir(ctx)?;
 
     let pub_file = recipients_dir.join(format!("{name}.pub"));
     if !pub_file.exists() {
@@ -304,7 +304,7 @@ pub(super) fn rm_core(ctx: &Context, name: &str) -> Result<()> {
 // ── show ────────────────────────────────────────────────────────────────────
 
 fn show(ctx: &Context, name: &str) -> Result<()> {
-    let recipients_dir = flat_recipients_dir(ctx);
+    let recipients_dir = flat_recipients_dir(ctx)?;
     let pub_file = recipients_dir.join(format!("{name}.pub"));
     if !pub_file.exists() {
         return Err(HimitsuError::Recipient(format!(
@@ -329,7 +329,7 @@ fn show(ctx: &Context, name: &str) -> Result<()> {
 // ── ls ──────────────────────────────────────────────────────────────────────
 
 fn ls(ctx: &Context) -> Result<()> {
-    let recipients_dir = flat_recipients_dir(ctx);
+    let recipients_dir = flat_recipients_dir(ctx)?;
     if !recipients_dir.exists() {
         return Ok(());
     }
@@ -441,7 +441,7 @@ fn render_recipient_table(
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
-fn flat_recipients_dir(ctx: &Context) -> PathBuf {
+fn flat_recipients_dir(ctx: &Context) -> Result<PathBuf> {
     rstore::recipients_dir_with_override(&ctx.store, ctx.recipients_path.as_deref())
 }
 

@@ -3452,6 +3452,22 @@ fn rekey_shuts_out_a_recipient_removed_from_a_custom_folder() {
 }
 
 #[test]
+fn a_qualified_reference_uses_the_folder_its_store_sets() {
+    let (bare, mac, _other) = two_machines();
+    let outsider = Machine::new(&bare);
+    mac.add_recipients_folder("team");
+    mac.use_recipients_folder("team");
+    let default = mac.store().join(".himitsu/recipients/outsider.pub");
+    std::fs::write(default, outsider.public_key()).unwrap();
+
+    mac.run(&["set", "github:acme/vault#prod/NEW", "new"])
+        .success();
+    mac.assert_reads("prod/NEW", "new");
+    outsider.run(&["sync"]).success();
+    outsider.run(&["read", "prod/NEW"]).failure();
+}
+
+#[test]
 fn sync_keeps_an_old_format_secret_deleted() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let (_bare, mac, other) = two_machines();
@@ -3574,8 +3590,11 @@ fn sync_pulls_the_fix_for_a_broken_store_config() {
     let (_bare, mac, other) = two_machines();
     let config = other.store().join(".himitsu/config.yaml");
     std::fs::write(&config, "recipients_path: [\n").unwrap();
-    other.run(&["set", "prod/OTHER", "x"]).success();
-    mac.run(&["sync"]).failure();
+    other.run(&["sync"]).success();
+    mac.run(&["sync"]).success();
+    // Who a new value is for cannot be told, but the old one can still be read.
+    mac.run(&["set", "prod/API_KEY", "new"]).failure();
+    mac.assert_reads("prod/API_KEY", "old");
 
     std::fs::remove_file(&config).unwrap();
     other.run(&["set", "prod/OTHER", "y"]).success();

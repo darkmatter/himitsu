@@ -139,12 +139,14 @@ pub fn recipients_dir(store: &Path) -> PathBuf {
     store.join(".himitsu").join("recipients")
 }
 
-/// Path to the recipients directory, respecting an optional override.
-pub fn recipients_dir_with_override(store: &Path, override_path: Option<&str>) -> PathBuf {
-    match override_path {
-        Some(p) => store.join(p),
+/// Path to the recipients directory of `store`: the one that its own config sets,
+/// or else `project_path`, which the project in use sets, or else the default.
+pub fn recipients_dir_with_override(store: &Path, project_path: Option<&str>) -> Result<PathBuf> {
+    let own = load_store_config(store)?.recipients_path;
+    Ok(match own.as_deref().or(project_path) {
+        Some(path) => store.join(path),
         None => recipients_dir(store),
-    }
+    })
 }
 
 /// Path to the store's own config file.
@@ -559,14 +561,13 @@ pub struct SecretStore {
 impl SecretStore {
     /// Open a secret store, resolving directory paths once.
     ///
-    /// `recipients_path_override` comes from `Context.recipients_path` (which
-    /// itself was loaded from store config or project config at dispatch time).
-    pub fn open(store: &Path, recipients_path_override: Option<&str>) -> Self {
-        Self {
+    /// `project_path` comes from `Context.recipients_path`.
+    pub fn open(store: &Path, project_path: Option<&str>) -> Result<Self> {
+        Ok(Self {
             root: store.to_path_buf(),
             secrets: secrets_dir(store),
-            recipients: recipients_dir_with_override(store, recipients_path_override),
-        }
+            recipients: recipients_dir_with_override(store, project_path)?,
+        })
     }
 
     /// The store root path.
@@ -769,14 +770,20 @@ mod tests {
     #[test]
     fn recipients_dir_with_override_uses_custom_path() {
         let tmp = tempfile::tempdir().unwrap();
-        let custom = recipients_dir_with_override(tmp.path(), Some("custom/recipients"));
-        assert_eq!(custom, tmp.path().join("custom/recipients"));
+        let dir = |project| recipients_dir_with_override(tmp.path(), project).unwrap();
+        assert_eq!(dir(Some("project")), tmp.path().join("project"));
+
+        // The store's own setting wins over the project's.
+        std::fs::create_dir(tmp.path().join(".himitsu")).unwrap();
+        std::fs::write(store_config_path(tmp.path()), "recipients_path: own\n").unwrap();
+        assert_eq!(dir(Some("project")), tmp.path().join("own"));
+        assert_eq!(dir(None), tmp.path().join("own"));
     }
 
     #[test]
     fn recipients_dir_with_override_none_uses_default() {
         let tmp = tempfile::tempdir().unwrap();
-        let default = recipients_dir_with_override(tmp.path(), None);
+        let default = recipients_dir_with_override(tmp.path(), None).unwrap();
         assert_eq!(default, recipients_dir(tmp.path()));
     }
 

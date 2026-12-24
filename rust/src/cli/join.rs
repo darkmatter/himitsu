@@ -55,7 +55,7 @@ pub(super) fn join_core(ctx: &Context, name: Option<String>) -> Result<JoinOutco
     }
 
     let recipients_dir =
-        rstore::recipients_dir_with_override(&ctx.store, ctx.recipients_path.as_deref());
+        rstore::recipients_dir_with_override(&ctx.store, ctx.recipients_path.as_deref())?;
     std::fs::create_dir_all(&recipients_dir)?;
     let name = name.unwrap_or_else(|| {
         let base = default_recipient_name();

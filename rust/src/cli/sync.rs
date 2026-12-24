@@ -40,7 +40,7 @@ pub enum Side {
 }
 
 pub fn run(args: SyncArgs, ctx: &Context) -> Result<()> {
-    let mut stores = chosen_stores(args.store.as_deref(), ctx)?;
+    let stores = chosen_stores(args.store.as_deref(), ctx)?;
     if stores.is_empty() {
         println!("no stores found; use `himitsu remote add <org/repo>` to add one");
         return Ok(());
@@ -54,12 +54,9 @@ pub fn run(args: SyncArgs, ctx: &Context) -> Result<()> {
     };
 
     let mut failed = Vec::new();
-    for ctx in &mut stores {
+    for ctx in &stores {
         let store = search::store_label(&ctx.store, ctx);
-        let synced = ctx
-            .project_recipients_path()
-            .and_then(|path| sync(ctx, path.as_deref(), args.prefer));
-        match synced {
+        match sync(ctx, args.prefer) {
             Ok(summary) => println!("{store}: {summary}"),
             Err(e) => {
                 eprintln!("warning: sync failed for '{store}': {e}");
@@ -92,10 +89,10 @@ fn chosen_stores(slug: Option<&str>, ctx: &Context) -> Result<Vec<Context>> {
             return Err(HimitsuError::StoreNotFound(slug));
         }
         // The selected project says nothing about other stores.
-        let project_root = ctx.project_root.clone().filter(|_| store == ctx.store);
+        let recipients_path = ctx.recipients_path.clone().filter(|_| store == ctx.store);
         Ok(Context {
             store,
-            project_root,
+            recipients_path,
             ..ctx.clone()
         })
     };
@@ -105,29 +102,16 @@ fn chosen_stores(slug: Option<&str>, ctx: &Context) -> Result<Vec<Context>> {
 /// Bring `ctx.store` level with `origin/<current-branch>`: pull what the remote
 /// has, keep local edits, and push every commit the remote lacks.
 ///
-/// `project_path` is the recipients folder that the project sets. It applies
-/// while the store sets none, and a sync can bring in either.
-///
 /// Returns a one-line summary and prints nothing, so the TUI can call it too.
-pub fn sync_store(
-    ctx: &mut Context,
-    project_path: Option<&str>,
-    prefer: Option<Side>,
-) -> Result<String> {
-    let synced = pull_and_push(ctx, project_path, prefer);
-    // Whatever is encrypted next has to use the setting that was just pulled.
-    ctx.recipients_path = recipients_path(&ctx.store, project_path)?;
+pub fn sync_store(ctx: &Context, prefer: Option<Side>) -> Result<String> {
+    let synced = pull_and_push(ctx, prefer);
     let _ = crate::completions_cache::refresh_store(&ctx.state_dir, &ctx.store);
     synced
 }
 
 /// [`sync_store`], then re-encrypt the secrets whose recipients have changed.
-pub fn sync_and_rekey(
-    ctx: &mut Context,
-    project_path: Option<&str>,
-    prefer: Option<Side>,
-) -> Result<String> {
-    let summary = sync_store(ctx, project_path, prefer)?;
+pub fn sync_and_rekey(ctx: &Context, prefer: Option<Side>) -> Result<String> {
+    let summary = sync_store(ctx, prefer)?;
     let rekeyed = rekey::rekey_store(ctx, None, false);
     // A rekey that stops half-way leaves whole files behind, so what it did is
     // delivered either way.
@@ -135,12 +119,6 @@ pub fn sync_and_rekey(
         deliver(ctx)?;
     }
     Ok(format!("{summary}, {} secret(s) rekeyed", rekeyed?))
-}
-
-/// The recipients folder that `store` is set to use, or else the project's.
-fn recipients_path(store: &Path, project_path: Option<&str>) -> Result<Option<String>> {
-    let own = store::load_store_config(store)?.recipients_path;
-    Ok(own.or_else(|| project_path.map(str::to_string)))
 }
 
 fn current_branch(store: &Path) -> Result<String> {
@@ -167,11 +145,7 @@ fn deliver(ctx: &Context) -> Result<()> {
     Ok(())
 }
 
-fn pull_and_push(
-    ctx: &Context,
-    project_path: Option<&str>,
-    prefer: Option<Side>,
-) -> Result<String> {
+fn pull_and_push(ctx: &Context, prefer: Option<Side>) -> Result<String> {
     let cwd = &ctx.store;
     let branch = current_branch(cwd)?;
     let upstream = format!("origin/{branch}");
@@ -227,7 +201,7 @@ fn pull_and_push(
         return Ok("pulled".to_string());
     }
     let base = git::run(&["merge-base", &head, &upstream], cwd)?;
-    reapply_local_changes(ctx, project_path, [base.trim(), &head, &upstream], prefer)?;
+    reapply_local_changes(ctx, [base.trim(), &head, &upstream], prefer)?;
     if git::count_commits(&format!("{upstream}..HEAD"), cwd)? == 0 {
         return Ok("pulled".to_string());
     }
@@ -248,7 +222,6 @@ fn pull_and_push(
 /// once it is complete: a conflict leaves the store and its commits as they were.
 fn reapply_local_changes(
     ctx: &Context,
-    project_path: Option<&str>,
     [base, head, upstream]: [&str; 3],
     prefer: Option<Side>,
 ) -> Result<()> {
@@ -276,7 +249,7 @@ fn reapply_local_changes(
             let dir = dir.to_string_lossy();
             git::run(&["worktree", "add", "--detach", &dir, rev], local)?;
         }
-        merge_paths(ctx, project_path, &before, &next, &changed, prefer)?;
+        merge_paths(ctx, &before, &next, &changed, prefer)?;
 
         git::run(&["add", "-A"], &next)?;
         if git::run(&["diff", "--cached", "--quiet"], &next).is_err() {
@@ -299,17 +272,13 @@ fn reapply_local_changes(
 /// the remote's version. `before` is a checkout of the common ancestor.
 fn merge_paths(
     ctx: &Context,
-    project_path: Option<&str>,
     before: &Path,
     next: &Path,
     changed: &[&str],
     prefer: Option<Side>,
 ) -> Result<()> {
     let local = ctx.store.as_path();
-    let recipients = |store: &Path| {
-        let path = recipients_path(store, project_path)?;
-        age::collect_recipients(store, path.as_deref())
-    };
+    let recipients = |store: &Path| age::collect_recipients(store, ctx.recipients_path.as_deref());
     let mine = recipients(local)?;
     let theirs = recipients(next)?;
     let mut conflicts = Vec::new();
@@ -331,12 +300,7 @@ fn merge_paths(
         .iter()
         .map(ToString::to_string)
         .eq(theirs.iter().map(ToString::to_string));
-    // Older keys of this user are found through the recipients folder in use here.
-    let identities = Context {
-        recipients_path: recipients_path(local, project_path)?,
-        ..ctx.clone()
-    }
-    .load_identities()?;
+    let identities = ctx.load_identities()?;
     let value = |store: &Path, name: &str| match rekey::read_value(store, name, &identities) {
         Err(HimitsuError::SecretNotFound(_)) => Ok(None),
         value => value.map(Some),
