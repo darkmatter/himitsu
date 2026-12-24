@@ -3850,6 +3850,15 @@ fn sync_does_not_take_a_tag_for_the_branch_on_origin() {
 }
 
 #[test]
+fn sync_of_an_empty_store_path_does_not_sync_every_store() {
+    let (bare, mac, _other) = two_machines();
+    mac.run(&["set", "prod/NEW", "x", "--no-push"]).success();
+    mac.run(&["--store", "", "sync"]).failure();
+    let log = git_in(bare.path(), &["log", "--format=%s", "main"]);
+    assert!(!String::from_utf8(log.stdout).unwrap().contains("prod/NEW"));
+}
+
+#[test]
 fn sync_takes_commits_only_from_origin() {
     let (bare, mac, _other) = two_machines();
     let config = mac.0.path().join("config.yaml");
