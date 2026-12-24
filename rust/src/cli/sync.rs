@@ -272,7 +272,8 @@ fn reapply_local_changes(
     let mut fields = diff.split_terminator('\0');
     let mut changed = Vec::new();
     while let (Some(modes), Some(path)) = (fields.next(), fields.next()) {
-        if !is_plain_file(modes, path) {
+        let is_here = |path: &str| changed.contains(&path) || local.join(path).exists();
+        if !is_plain_file(modes, path) || !is_managed(path, is_here) {
             return Err(HimitsuError::Git(format!(
                 "local commits also change {path} in a way that himitsu does not; \
                  rebase and push those commits with git first"
@@ -464,10 +465,19 @@ fn pick<T: PartialEq>(base: &T, local: &T, remote: &T) -> Option<Side> {
 /// modes. Only the contents of such a file can be carried over.
 fn is_plain_file(modes: &str, path: &str) -> bool {
     let mut modes = modes.trim_start_matches(':').split(' ').take(2);
-    path.starts_with(".himitsu/")
-        // This stands for bytes that are not UTF-8, so it is not the file's name.
-        && !path.contains(char::REPLACEMENT_CHARACTER)
+    // This stands for bytes that are not UTF-8, so it is not the file's name.
+    !path.contains(char::REPLACEMENT_CHARACTER)
         && modes.all(|mode| ["100644", "000000"].contains(&mode))
+}
+
+/// Whether himitsu manages the file at `path`: one in its own folder, or, as a
+/// recipients directory can be elsewhere, a public key or the description of one.
+/// `is_here` says whether local commits have, or had, a file.
+fn is_managed(path: &str, is_here: impl Fn(&str) -> bool) -> bool {
+    let described = path.strip_suffix(".yaml").map(|name| format!("{name}.pub"));
+    path.starts_with(".himitsu/")
+        || path.ends_with(".pub")
+        || described.is_some_and(|key| is_here(&key))
 }
 
 /// The name of the secret stored at `path`, which is relative to the store.
