@@ -3492,6 +3492,7 @@ fn a_project_secret_stays_with_the_project_when_it_is_encrypted_again() {
         &["sync", "--rekey"][..],
         &["rekey"],
         &["tag", "prod/TEAM", "add", "pci"],
+        &["set", "prod/TEAM", "team"],
     ] {
         mac.run(command).success();
         team.assert_private("prod/TEAM");

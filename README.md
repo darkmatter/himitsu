@@ -470,8 +470,8 @@ himitsu rekey prod    # one subtree
 A secret stays with the recipients it was written for. These are the store's,
 unless it was set in a project whose config has a `recipients_path`: a folder in
 the store that lists who that project's secrets are for. Set such a secret with
-`--project`, or in the TUI opened in that project. Rekeying or syncing it
-elsewhere does not open it to the rest of the store.
+`--project`, or in the TUI opened in that project. Setting it again, rekeying it
+or syncing it elsewhere does not open it to the rest of the store.
 
 `--force` re-encrypts every matched secret for the recipients in use where you run
 it: the project's with `--project`, or else the store's. Secrets that an earlier
