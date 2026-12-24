@@ -474,9 +474,12 @@ the store that lists who that project's secrets are for. Set such a secret with
 or syncing it elsewhere does not open it to the rest of the store.
 
 `--force` re-encrypts every matched secret for the recipients in use where you run
-it: the project's with `--project`, or else the store's. Secrets that an earlier
-version of himitsu wrote do not record whom they are for. A plain `rekey` takes
-them to be for the recipients in use too.
+it: the project's with `--project`, or else the store's. Use it to give a secret
+that exists already to a project, or back to the store. `himitsu --project set`
+refuses to do that on the side.
+
+Secrets that an earlier version of himitsu wrote do not record whom they are for.
+A plain `rekey` takes them to be for the recipients in use too.
 
 ### `himitsu search <query>`
 

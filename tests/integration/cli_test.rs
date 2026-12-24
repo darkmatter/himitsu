@@ -3309,6 +3309,12 @@ impl Team {
         machine.run(&[&[&project[..]], args].concat()).success();
     }
 
+    /// Give a secret of the store to this project, with a new value.
+    fn take(&self, machine: &Machine, path: &str, value: &str) {
+        self.run(machine, &["rekey", "--force", path]);
+        self.run(machine, &["set", path, value]);
+    }
+
     fn assert_private(&self, path: &str) {
         self.outsider.run(&["sync"]).success();
         self.outsider.run(&["read", path]).failure();
@@ -3448,11 +3454,32 @@ fn a_project_secret_stays_with_the_project_when_the_store_changes_folders() {
 }
 
 #[test]
+fn set_does_not_move_a_secret_to_another_project() {
+    let (bare, mac, other) = two_machines();
+    let team = Team::new(&bare, &mac, &other);
+    let project = format!("--project={}", team.project.path().display());
+    let refuses = |path: &str| {
+        mac.run(&[&project, "set", path, "new"])
+            .failure()
+            .stderr(predicate::str::contains("rekey --force"));
+        mac.assert_reads(path, "old");
+    };
+    refuses("prod/API_KEY");
+
+    team.run(&mac, &["set", "prod/TEAM", "old"]);
+    let config = team.project.path().join("himitsu.yaml");
+    let ops = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(config, ops.replace("team", "ops")).unwrap();
+    mac.add_recipients_folder("ops");
+    refuses("prod/TEAM");
+}
+
+#[test]
 fn sync_does_not_open_a_project_secret_to_the_whole_store() {
     let (bare, mac, other) = two_machines();
     let team = Team::new(&bare, &mac, &other);
     other.run(&["set", "prod/OTHER", "x"]).success();
-    team.run(&mac, &["set", "prod/API_KEY", "new"]);
+    team.take(&mac, "prod/API_KEY", "new");
     mac.run(&["sync"]).success();
 
     other.run(&["sync"]).success();
@@ -3514,7 +3541,7 @@ fn sync_prefers_a_side_only_where_both_made_a_change() {
     let config = team.project.path().join("himitsu.yaml");
     let ops = std::fs::read_to_string(&config).unwrap();
     std::fs::write(config, ops.replace("team", "ops")).unwrap();
-    team.run(&mac, &["set", "prod/API_KEY", "new"]);
+    team.take(&mac, "prod/API_KEY", "new");
     mac.run(&["sync"])
         .failure()
         .stderr(predicate::str::contains("prod/API_KEY (who can read it)"));
@@ -3551,7 +3578,7 @@ fn sync_asks_who_an_edit_from_an_earlier_version_is_for() {
     let (bare, mac, other) = two_machines();
     let team = Team::new(&bare, &mac, &other);
     other.run(&["set", "prod/OTHER", "x"]).success();
-    team.run(&mac, &["set", "prod/API_KEY", "new"]);
+    team.take(&mac, "prod/API_KEY", "new");
     mac.age_envelope("prod/API_KEY");
     mac.run(&["sync"])
         .failure()
