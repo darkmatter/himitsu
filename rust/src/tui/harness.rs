@@ -308,7 +308,7 @@ mod tests {
         };
         let wire = secret_value::encode(&sv);
         let ct = hage::encrypt(&wire, recipients).unwrap();
-        store::write_secret(store_path, path, &ct, recipients).unwrap();
+        store::write_secret(store_path, path, &ct, recipients, None).unwrap();
     }
 
     // ── Flow 1: search → filter → Enter → viewer ──────────────────────
@@ -724,7 +724,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_command_goes_back_to_the_project_recipients_when_the_store_drops_its_own() {
+    fn sync_command_keeps_a_project_secret_to_the_project() {
         let mut fx = Fixture::new();
         let project = fx._tmp.path().join("project");
         std::fs::create_dir(&project).unwrap();
@@ -734,29 +734,33 @@ mod tests {
         )
         .unwrap();
         fx.ctx.project_root = Some(project);
-        // The default folder has a key that neither the store nor the project uses.
-        let default = fx.alpha_path.join(".himitsu/recipients");
-        for folder in ["ops", "team"] {
-            std::fs::create_dir(fx.alpha_path.join(folder)).unwrap();
-            let to = fx.alpha_path.join(folder).join("me.pub");
-            std::fs::copy(default.join("me.pub"), to).unwrap();
-        }
-        let outsider = Identity::generate().to_public().to_string();
-        std::fs::write(default.join("outsider.pub"), &outsider).unwrap();
-        let config = ".himitsu/config.yaml";
-        std::fs::write(fx.alpha_path.join(config), "recipients_path: ops\n").unwrap();
+        std::fs::create_dir(fx.alpha_path.join("team")).unwrap();
+        let me = fx.alpha_path.join(".himitsu/recipients/me.pub");
+        std::fs::copy(me, fx.alpha_path.join("team/me.pub")).unwrap();
+        let in_project = Context {
+            recipients_path: Some("team".into()),
+            ..fx.ctx.clone()
+        };
+        let value = SecretValue::default();
+        crate::cli::store_ops::set_secret(&in_project, "prod/TEAM", &value).unwrap();
 
+        // Another machine lets someone into the store.
         let other = share_alpha(&fx);
-        git(&["rm", config], &other);
-        git(&["commit", "-m", "drop the store's own folder"], &other);
+        let newcomer = Identity::generate().to_public().to_string();
+        std::fs::write(other.join(".himitsu/recipients/new.pub"), &newcomer).unwrap();
+        git(&["add", "."], &other);
+        git(&["commit", "-m", "recipient add new"], &other);
         git(&["push"], &other);
 
         let mut h = TuiHarness::new(&fx.ctx);
         run_sync_command(&mut h);
-        assert!(h.contains("pulled"), "{}", h.rendered());
-        let meta = store::read_secret_meta(&fx.alpha_path, "prod/API_KEY").unwrap();
-        assert_eq!(meta.recipients.len(), 1);
-        assert!(!meta.recipients.contains(&outsider));
+        assert!(h.contains("2 secret(s) rekeyed"), "{}", h.rendered());
+        let lets_in = |path: &str| {
+            let meta = store::read_secret_meta(&fx.alpha_path, path).unwrap();
+            meta.recipients.contains(&newcomer)
+        };
+        assert!(lets_in("prod/API_KEY"));
+        assert!(!lets_in("prod/TEAM"));
     }
 
     // ── Flow 4: configurable keybindings (hm-3cm) ──────────────────────

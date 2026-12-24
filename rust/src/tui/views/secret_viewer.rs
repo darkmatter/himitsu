@@ -111,7 +111,10 @@ impl SecretViewerView {
         // The viewer inherits the outer context but must operate against the
         // store the result came from, not whatever `ctx.store` happens to be.
         let mut ctx_owned = ctx.clone();
-        ctx_owned.store = store_path.clone();
+        if store_path != ctx.store {
+            ctx_owned.store = store_path.clone();
+            ctx_owned.recipients_path = None;
+        }
 
         // Best-effort eager decrypt so the metadata pane can show structured
         // fields. Failures are silent — the viewer still lets the user press
@@ -298,8 +301,10 @@ impl SecretViewerView {
             }
         };
 
-        let recipients =
-            age::collect_recipients(&self.store_path, self.ctx.recipients_path.as_deref())?;
+        let meta = store::read_secret_meta(&self.store_path, &self.path)?;
+        let in_use = self.ctx.recipients_path.as_deref();
+        let project_path = meta.written_for().unwrap_or(in_use);
+        let recipients = age::collect_recipients(&self.store_path, project_path)?;
         // Validate every tag against the shared grammar before any I/O so a
         // typo doesn't produce an unreadable envelope. The edit doc renders
         // tags as a comma-separated `tags:` row, so removing the row clears
@@ -335,7 +340,13 @@ impl SecretViewerView {
                 store::rename_secret(&self.store_path, &self.path, &new_path)?;
                 self.path = new_path.clone();
             }
-            store::write_secret(&self.store_path, &self.path, &ciphertext, &recipients)
+            store::write_secret(
+                &self.store_path,
+                &self.path,
+                &ciphertext,
+                &recipients,
+                project_path,
+            )
         })?;
         if let Ok(meta) = store::read_secret_meta(&self.store_path, &self.path) {
             self.meta = meta;
@@ -969,7 +980,7 @@ mod tests {
         // Encrypt and write a secret through the real store writer.
         let recipients = age::collect_recipients(&store, None).unwrap();
         let ct = age::encrypt(b"s3cret", &recipients).unwrap();
-        store::write_secret(&store, "prod/API_KEY", &ct, &recipients).unwrap();
+        store::write_secret(&store, "prod/API_KEY", &ct, &recipients, None).unwrap();
 
         let ctx = Context {
             data_dir,
@@ -1310,6 +1321,61 @@ s3cret";
         assert!(store::read_secret(&ctx.store, &path).is_ok());
     }
 
+    const EDITED: &str = "\
+path: prod/API_KEY
+description: edited
+url:
+totp:
+expires_at:
+env_key:
+---
+s3cret";
+
+    #[test]
+    fn finish_edit_keeps_a_secret_with_the_project_it_was_set_in() {
+        let (_dir, ctx, path) = seeded_store_with_secret();
+        // The project lists only this user, the store someone else too.
+        let listed = ctx.store.join(".himitsu/recipients");
+        std::fs::create_dir(ctx.store.join("team")).unwrap();
+        std::fs::copy(listed.join("me.pub"), ctx.store.join("team/me.pub")).unwrap();
+        let other = ::age::x25519::Identity::generate().to_public();
+        std::fs::write(listed.join("other.pub"), other.to_string()).unwrap();
+        let in_project = Context {
+            recipients_path: Some("team".into()),
+            ..ctx.clone()
+        };
+        let sv = SecretValue::default();
+        crate::cli::store_ops::set_secret(&in_project, &path, &sv).unwrap();
+
+        let mut view =
+            SecretViewerView::new(&ctx, "test/repo".into(), ctx.store.clone(), path.clone());
+        view.finish_edit(Ok(Some(EDITED.to_string())));
+        assert_eq!(view.read_decoded().unwrap().description, "edited");
+        let meta = store::read_secret_meta(&ctx.store, &path).unwrap();
+        assert_eq!(meta.recipients.len(), 1);
+        assert_eq!(meta.written_for(), Some(Some("team")));
+    }
+
+    #[test]
+    fn finish_edit_does_not_look_for_a_project_in_another_store() {
+        let (dir, ctx, path) = seeded_store_with_secret();
+        let in_project = Context {
+            store: dir.path().join("elsewhere"),
+            recipients_path: Some("team".into()),
+            ..ctx.clone()
+        };
+        // Files from earlier versions do not say whom they are for.
+        let file = ctx.store.join(".himitsu/secrets/prod/API_KEY.yaml");
+        let ciphertext = store::read_secret(&ctx.store, &path).unwrap();
+        std::fs::write(file.with_extension("age"), ciphertext).unwrap();
+        std::fs::remove_file(file).unwrap();
+
+        let store = ctx.store.clone();
+        let mut view = SecretViewerView::new(&in_project, "test/repo".into(), store, path);
+        view.finish_edit(Ok(Some(EDITED.to_string())));
+        assert_eq!(view.read_decoded().unwrap().description, "edited");
+    }
+
     #[test]
     fn finish_edit_renames_secret_and_preserves_history() {
         let (_dir, ctx, path) = seeded_store_with_secret();
@@ -1348,7 +1414,7 @@ s3cret";
         // Seed a second secret to collide with.
         let recipients = age::collect_recipients(&ctx.store, None).unwrap();
         let ct = age::encrypt(b"other", &recipients).unwrap();
-        store::write_secret(&ctx.store, "other/KEY", &ct, &recipients).unwrap();
+        store::write_secret(&ctx.store, "other/KEY", &ct, &recipients, None).unwrap();
 
         let mut view =
             SecretViewerView::new(&ctx, "test/repo".into(), ctx.store.clone(), path.clone());

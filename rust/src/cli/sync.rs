@@ -1,9 +1,10 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use ::age::x25519::{Identity, Recipient};
+use ::age::x25519::Identity;
 use clap::{Args, ValueEnum};
 
+use super::rekey::{Rekeyed, Scope};
 use super::{Context, rekey, search};
 use crate::config;
 use crate::crypto::age;
@@ -111,14 +112,19 @@ pub fn sync_store(ctx: &Context, prefer: Option<Side>) -> Result<String> {
 
 /// [`sync_store`], then re-encrypt the secrets whose recipients have changed.
 pub fn sync_and_rekey(ctx: &Context, prefer: Option<Side>) -> Result<String> {
-    let summary = sync_store(ctx, prefer)?;
-    let rekeyed = rekey::rekey_store(ctx, None, false);
+    let mut summary = sync_store(ctx, prefer)?;
+    let rekeyed = rekey::rekey_store(ctx, None, Scope::Known);
     // A rekey that stops half-way leaves whole files behind, so what it did is
     // delivered either way.
     if ctx.commit("himitsu sync: rekey")? {
         deliver(ctx)?;
     }
-    Ok(format!("{summary}, {} secret(s) rekeyed", rekeyed?))
+    let Rekeyed { count, left } = rekeyed?;
+    summary += &format!(", {count} secret(s) rekeyed");
+    if left > 0 {
+        summary += &format!(", {left} left to `himitsu rekey`");
+    }
+    Ok(summary)
 }
 
 fn current_branch(store: &Path) -> Result<String> {
@@ -249,7 +255,7 @@ fn reapply_local_changes(
             let dir = dir.to_string_lossy();
             git::run(&["worktree", "add", "--detach", &dir, rev], local)?;
         }
-        merge_paths(ctx, &before, &next, &changed, prefer)?;
+        merge_paths(ctx, scratch.path(), &changed, prefer)?;
 
         git::run(&["add", "-A"], &next)?;
         if git::run(&["diff", "--cached", "--quiet"], &next).is_err() {
@@ -269,18 +275,15 @@ fn reapply_local_changes(
 }
 
 /// Carry the local version of each `changed` path over to `next`, a checkout of
-/// the remote's version. `before` is a checkout of the common ancestor.
+/// the remote's version in `scratch`. `base` is one of the common ancestor.
 fn merge_paths(
     ctx: &Context,
-    before: &Path,
-    next: &Path,
+    scratch: &Path,
     changed: &[&str],
     prefer: Option<Side>,
 ) -> Result<()> {
+    let (before, next) = (&scratch.join("base"), &scratch.join("next"));
     let local = ctx.store.as_path();
-    let recipients = |store: &Path| age::collect_recipients(store, ctx.recipients_path.as_deref());
-    let mine = recipients(local)?;
-    let theirs = recipients(next)?;
     let mut conflicts = Vec::new();
 
     for path in changed.iter().filter(|path| secret_name(path).is_none()) {
@@ -295,103 +298,107 @@ fn merge_paths(
 
     // The recipients, and which folder lists them, are settled now. Secrets can
     // be encrypted to them.
-    let recipients = recipients(next)?;
-    let recipients_moved = !recipients
-        .iter()
-        .map(ToString::to_string)
-        .eq(theirs.iter().map(ToString::to_string));
     let identities = ctx.load_identities()?;
-    let value = |store: &Path, name: &str| match rekey::read_value(store, name, &identities) {
-        Err(HimitsuError::SecretNotFound(_)) => Ok(None),
-        value => value.map(Some),
-    };
-    // An old store has `.age` files, which a rekey turns into `.yaml`.
-    let files = |store: &Path, name: &str| -> Result<_> {
-        let dir = store::secrets_dir(store);
-        let yaml = read_file(&dir.join(format!("{name}.yaml")))?;
-        Ok((yaml, read_file(&dir.join(format!("{name}.age")))?))
-    };
-
     let names: BTreeSet<&str> = changed
         .iter()
         .filter_map(|path| secret_name(path))
         .collect();
+    let mut unclear = Vec::new();
     for name in names {
-        let by_file = pick(
-            &files(before, name)?,
-            &files(local, name)?,
-            &files(next, name)?,
-        );
-        let side = match by_file {
-            Some(side) => side,
-            None => {
-                let base = value(before, name)?;
-                match pick(&base, &value(local, name)?, &value(next, name)?).or(prefer) {
-                    Some(side) => side,
-                    None => {
-                        conflicts.push(name.to_string());
-                        continue;
-                    }
-                }
-            }
-        };
-
-        // A local file is never copied. It can hold earlier values that were not
-        // pushed either, and nothing in it proves who can decrypt them. Its value
-        // is encrypted afresh instead, on top of the history the remote has.
-        let (winner, listed) = match side {
-            Side::Local => (local, &mine),
-            Side::Remote if recipients_moved => (next, &theirs),
-            Side::Remote => continue,
-        };
-        if let Some(value) = value(winner, name)? {
-            let readers = readers(winner, name, listed, &recipients, &identities)?;
-            rekey::write_value(next, name, value, &readers)?;
-        } else {
-            // In whichever format it is, or both.
-            while files(next, name)? != (None, None) {
-                store::delete_secret(next, name)?;
-            }
+        match merge_secret(name, [before, local, next], &identities, prefer)? {
+            Merged::Done => {}
+            Merged::Conflict => conflicts.push(name.to_string()),
+            Merged::Unclear => unclear.push(name.to_string()),
         }
     }
 
-    if conflicts.is_empty() {
-        Ok(())
-    } else {
-        Err(HimitsuError::SyncConflict(conflicts))
+    if !conflicts.is_empty() {
+        return Err(HimitsuError::SyncConflict(conflicts));
     }
+    if !unclear.is_empty() {
+        return Err(HimitsuError::UnclearRecipients(unclear));
+    }
+    Ok(())
 }
 
-/// Who can read the secret `name` of `store` once it is encrypted again.
-///
-/// If it was encrypted for exactly what `store` had `listed`, that is what is
-/// listed now: `recipients`. Otherwise it was written before the list changed, or
-/// with `--project` for a list that this sync does not know. Then nobody who
-/// could not read it before gets to.
-fn readers(
-    store: &Path,
+/// What came of carrying a secret over.
+enum Merged {
+    Done,
+    /// It changed on both sides.
+    Conflict,
+    /// It would have to be encrypted again, and its file does not say for whom.
+    Unclear,
+}
+
+/// Carry over the secret `name`, which changed in `local`, as [`merge_paths`] does.
+fn merge_secret(
     name: &str,
-    listed: &[Recipient],
-    recipients: &[Recipient],
+    [before, local, next]: [&Path; 3],
     identities: &[Identity],
-) -> Result<Vec<Recipient>> {
-    let recorded = store::read_secret_meta(store, name)?.recipients;
-    // Files in an old format do not say who can read them.
-    if recorded.is_empty() || rekey::is_current(store, name, listed)? {
-        return Ok(recipients.to_vec());
+    prefer: Option<Side>,
+) -> Result<Merged> {
+    // An old store has `.age` files, which a rekey turns into `.yaml`.
+    let files = |store: &Path| -> Result<_> {
+        let dir = store::secrets_dir(store);
+        let yaml = read_file(&dir.join(format!("{name}.yaml")))?;
+        Ok((yaml, read_file(&dir.join(format!("{name}.age")))?))
+    };
+    let value = |store: &Path| match rekey::read_value(store, name, identities) {
+        Err(HimitsuError::SecretNotFound(_)) => Ok(None),
+        value => value.map(Some),
+    };
+    let mut side = pick(&files(before)?, &files(local)?, &files(next)?);
+    if side.is_none() {
+        side = pick(&value(before)?, &value(local)?, &value(next)?).or(prefer);
     }
-    let mut readers = recipients.to_vec();
-    readers.retain(|recipient| recorded.contains(&recipient.to_string()));
-    let mut own = identities
-        .iter()
-        .map(|identity| identity.to_public().to_string());
-    if own.any(|key| readers.iter().any(|reader| reader.to_string() == key)) {
-        return Ok(readers);
+    let Some(side) = side else {
+        return Ok(Merged::Conflict);
+    };
+
+    // Whom a secret is for can change without its value, so that is settled
+    // separately where both sides say it.
+    let meta = |store| store::read_secret_meta(store, name);
+    let (base, mine, theirs) = (meta(before)?, meta(local)?, meta(next)?);
+    let for_side = match [mine.written_for(), theirs.written_for()] {
+        [Some(mine), Some(theirs)] => pick(&base.written_for(), &Some(mine), &Some(theirs)),
+        _ => Some(side),
+    };
+    let (side, for_side) = match (for_side, prefer) {
+        (Some(for_side), _) => (side, for_side),
+        (None, Some(prefer)) => (prefer, prefer),
+        (None, None) => return Ok(Merged::Conflict),
+    };
+    let written_for = match for_side {
+        Side::Local => mine.written_for(),
+        Side::Remote => theirs.written_for(),
+    };
+
+    let value = match (side, written_for) {
+        (Side::Local, _) => value(local)?,
+        // The remote's file stays as it is if it does not say whom it is for.
+        (Side::Remote, None) => return Ok(Merged::Done),
+        (Side::Remote, Some(_)) => value(next)?,
+    };
+    let Some(value) = value else {
+        // Deleted here, so there too: in whichever format it is, or both.
+        while files(next)? != (None, None) {
+            store::delete_secret(next, name)?;
+        }
+        return Ok(Merged::Done);
+    };
+    let Some(project_path) = written_for else {
+        return Ok(Merged::Unclear);
+    };
+    let is_there = side == Side::Remote
+        && theirs.written_for() == written_for
+        && rekey::is_current(&theirs, &age::collect_recipients(next, project_path)?);
+    if !is_there {
+        // A local file is never copied. It can hold earlier values that were not
+        // pushed either, for recipients who were removed since. Its value is
+        // encrypted afresh instead, on top of the history the remote has.
+        rekey::write_value(next, name, value, project_path)?;
     }
-    Err(HimitsuError::Recipient(format!(
-        "{name} is encrypted for other recipients than this store lists. If a project \
-         lists them, run `himitsu --project sync` there"
-    )))
+    Ok(Merged::Done)
 }
 
 /// Three-way choice: the side that changed since `base`, or `None` when both
