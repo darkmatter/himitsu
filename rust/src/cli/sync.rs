@@ -407,10 +407,8 @@ fn merge_secret(
         [Some(mine), Some(theirs)] => pick(&base.written_for(), &Some(mine), &Some(theirs)),
         _ => Some(side),
     };
-    let (side, for_side) = match (for_side, prefer) {
-        (Some(for_side), _) => (side, for_side),
-        (None, Some(prefer)) => (prefer, prefer),
-        (None, None) => return Ok(Merged::Conflict("")),
+    let Some(for_side) = for_side.or(prefer) else {
+        return Ok(Merged::Conflict(" (who can read it)"));
     };
     let written_for = match for_side {
         Side::Local => mine.written_for(),
@@ -423,8 +421,8 @@ fn merge_secret(
         // does if this machine cannot read it: someone else has to encrypt it again.
         (Side::Remote, None) => return Ok(Merged::Done),
         (Side::Remote, Some(_)) => match value(next) {
-            Ok(Some(value)) => Some(value),
-            _ => return Ok(Merged::Done),
+            Err(_) if theirs.written_for() == written_for => return Ok(Merged::Done),
+            value => value?,
         },
     };
     let Some(value) = value else {
