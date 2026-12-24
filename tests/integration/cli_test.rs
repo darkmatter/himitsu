@@ -3866,6 +3866,33 @@ fn sync_leaves_repos_that_are_not_stores_alone() {
 }
 
 #[test]
+fn sync_carries_over_recipients_outside_the_himitsu_folder() {
+    let (_bare, mac, other) = two_machines();
+    let (store, team) = (mac.store(), mac.store().join("team"));
+    std::fs::rename(store.join(".himitsu/recipients"), &team).unwrap();
+    std::fs::write(
+        store.join(".himitsu/config.yaml"),
+        "recipients_path: team\n",
+    )
+    .unwrap();
+    mac.run(&["sync"]).success();
+    other.run(&["sync"]).success();
+    assert!(other.store().join("team/self.pub").exists());
+
+    other.run(&["set", "prod/OTHER", "x"]).success();
+    let key = other.public_key();
+    let add = ["recipient", "add", "bob", "--age-key", &key];
+    mac.run(&[&add[..], &["--description", "Bob"]].concat())
+        .success()
+        .stderr(predicate::str::contains("not pushed"));
+    mac.run(&["sync"]).success();
+    other.run(&["sync"]).success();
+    for file in ["bob.pub", "bob.yaml"] {
+        assert!(other.store().join("team").join(file).exists(), "{file}");
+    }
+}
+
+#[test]
 fn sync_does_not_bring_back_commits_that_origin_dropped() {
     let (bare, mac, other) = two_machines();
     mac.run(&["set", "prod/GONE", "x"]).success();

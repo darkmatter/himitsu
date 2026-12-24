@@ -165,7 +165,8 @@ impl Context {
         crate::config::find_git_root(&self.store)
     }
 
-    /// Stage `.himitsu/` and commit if there are staged changes.
+    /// Stage `.himitsu/` and the recipients directory in use, and commit if there
+    /// are staged changes.
     ///
     /// Returns whether a parent commit was created: a missing git repo or a
     /// clean tree has nothing to commit. An error means that something exists
@@ -191,7 +192,7 @@ impl Context {
             } else {
                 status
                     .and_then(|_| self.git.ensure_on_branch(&sm))
-                    .and_then(|()| self.commit_all(&sm, ".", message))
+                    .and_then(|()| self.commit_all(&sm, &[".".into()], message))
             };
             let why = match committed {
                 Err(e) => e.to_string(),
@@ -206,7 +207,7 @@ impl Context {
             left_behind.get_or_insert(format!("submodule at {}: {why}", sm.display()));
         }
         let committed = self
-            .commit_all(&git_root, ".himitsu", message)
+            .commit_all(&git_root, &self.managed_paths(&git_root), message)
             .map_err(|e| HimitsuError::NotCommitted(e.to_string()))?;
         match left_behind {
             Some(why) => Err(HimitsuError::NotCommitted(why)),
@@ -214,8 +215,26 @@ impl Context {
         }
     }
 
-    /// Commit whatever has changed under `path`, along with what is staged.
-    fn commit_all(&self, repo: &std::path::Path, path: &str, message: &str) -> Result<bool> {
+    /// What himitsu manages in the store: its own folder, and the recipients
+    /// directory in use, which can be next to it.
+    fn managed_paths(&self, git_root: &std::path::Path) -> Vec<String> {
+        let mut paths = vec![".himitsu".to_string()];
+        let project_path = self.recipients_path.as_deref();
+        let dir = crate::remote::store::recipients_dir_with_override(&self.store, project_path);
+        let is_name = |part| matches!(part, std::path::Component::Normal(_));
+        if let Ok(dir) = &dir
+            && let Ok(dir) = dir.strip_prefix(git_root)
+            && !dir.as_os_str().is_empty()
+            && dir.components().all(is_name)
+            && !dir.starts_with(".himitsu")
+        {
+            paths.push(dir.to_string_lossy().into_owned());
+        }
+        paths
+    }
+
+    /// Commit whatever has changed under `paths`, along with what is staged.
+    fn commit_all(&self, repo: &std::path::Path, paths: &[String], message: &str) -> Result<bool> {
         // A submodule that a pull could not update is not a change. Staging it
         // would take back what was pulled.
         let outdated = crate::git::outdated_submodules(repo);
@@ -228,14 +247,17 @@ impl Context {
             .iter()
             .map(|submodule| format!(":(exclude,literal){submodule}"))
             .collect();
-        let paths: Vec<&str> = std::iter::once(path)
-            .chain(excluded.iter().map(String::as_str))
-            .collect();
-        // `git add` fails on a path that has no files yet.
-        let status = [&["status", "--porcelain", "--"], &paths[..]].concat();
-        if !self.git.run(&status, repo)?.trim().is_empty() {
-            let add = [&["add", "--all", "--"], &paths[..]].concat();
-            self.git.run(&add, repo)?;
+        for path in paths {
+            let paths: Vec<&str> = std::iter::once(path)
+                .chain(&excluded)
+                .map(String::as_str)
+                .collect();
+            // `git add` fails on a path that has no files yet.
+            let status = [&["status", "--porcelain", "--"], &paths[..]].concat();
+            if !self.git.run(&status, repo)?.trim().is_empty() {
+                let add = [&["add", "--all", "--"], &paths[..]].concat();
+                self.git.run(&add, repo)?;
+            }
         }
         if self.git.run(&["diff", "--cached", "--quiet"], repo).is_ok() {
             return Ok(false);
