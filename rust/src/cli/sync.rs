@@ -384,8 +384,15 @@ fn merge_secret(
         Err(HimitsuError::SecretNotFound(_)) => Ok(None),
         value => value.map(Some),
     };
+    let meta = |store| store::read_secret_meta(store, name);
+    let (base, mine, theirs) = (meta(before)?, meta(local)?, meta(next)?);
+    let is_moved =
+        |to: &store::SecretMeta| to.project_recipients_path != base.project_recipients_path;
     let mut note = "";
     let by_value = || match (value(local), value(next)) {
+        // Deleting a secret goes against giving it to others.
+        (Ok(Some(_)), Ok(None)) if is_moved(&mine) => None,
+        (Ok(None), Ok(Some(_))) if is_moved(&theirs) => None,
         // This machine may have got access later than the base was written.
         (Ok(mine), Ok(theirs)) => pick(&value(before).ok(), &Some(mine), &Some(theirs)),
         _ => {
@@ -400,15 +407,12 @@ fn merge_secret(
 
     // Whom a secret is for can change without its value, so that is settled
     // separately where both sides say it.
-    let meta = |store| store::read_secret_meta(store, name);
-    let (base, mine, theirs) = (meta(before)?, meta(local)?, meta(next)?);
-    let is_moved = mine.written_for() != base.written_for();
     let is_there = files(next)? != (None, None);
     let for_side = match [mine.written_for(), theirs.written_for()] {
         [Some(mine), Some(theirs)] => pick(&base.written_for(), &Some(mine), &Some(theirs)),
         // An earlier version changed the value there. That does not say whether the
         // new one is for whom the secret is for here.
-        [Some(_), None] if side == Side::Remote && is_moved && is_there => None,
+        [Some(_), None] if side == Side::Remote && is_moved(&mine) && is_there => None,
         _ => Some(side),
     };
     let Some(for_side) = for_side.or(prefer) else {

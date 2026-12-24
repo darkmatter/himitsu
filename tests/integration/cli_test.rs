@@ -3641,6 +3641,36 @@ fn sync_asks_whom_a_secret_is_for_if_an_earlier_version_changed_it_meanwhile() {
 }
 
 #[test]
+fn sync_asks_about_a_secret_that_was_deleted_and_given_to_a_project() {
+    let (bare, mac, other) = two_machines();
+    let team = Team::new(&bare, &mac, &other);
+    let delete = |machine: &Machine| {
+        let file = machine.store().join(".himitsu/secrets/prod/API_KEY.yaml");
+        std::fs::remove_file(file).unwrap();
+    };
+    let asks = || {
+        mac.run(&["sync"])
+            .failure()
+            .stderr(predicate::str::contains("prod/API_KEY"));
+    };
+    delete(&other);
+    other.run(&["sync"]).success();
+    team.run(&mac, &["rekey", "--force", "prod/API_KEY"]);
+    asks();
+    mac.run(&["sync", "--prefer", "local"]).success();
+    team.assert_private("prod/API_KEY");
+
+    // The other way round, and back to the store.
+    other.run(&["sync"]).success();
+    other.run(&["rekey", "--force", "prod/API_KEY"]).success();
+    other.run(&["sync"]).success();
+    delete(&mac);
+    asks();
+    mac.run(&["sync", "--prefer", "remote"]).success();
+    mac.assert_reads("prod/API_KEY", "old");
+}
+
+#[test]
 fn rekey_shuts_out_a_recipient_removed_from_a_custom_folder() {
     let (bare, mac, _other) = two_machines();
     let retired = Machine::new(&bare);
