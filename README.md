@@ -597,14 +597,25 @@ and writes a config backup before changing project YAML.
 
 ### `himitsu sync [store] [--rekey]`
 
-Pull from the git remote. Rekeying is explicit because it rewrites ciphertext
-when a secret's stored recipients differ from the current recipient set.
+Pull from the git remote, then push the local commits it does not have yet.
+Rekeying is explicit because it rewrites ciphertext when a secret's stored
+recipients differ from the current recipient set.
 
 ```bash
-himitsu sync          # pull all stores; does not rewrite ciphertext
-himitsu sync org/repo # pull one store; does not rewrite ciphertext
-himitsu sync --rekey  # pull, then re-encrypt only secrets with recipient drift
+himitsu sync                # sync all stores; does not rekey
+himitsu sync org/repo       # sync one store; does not rekey
+himitsu sync --rekey        # also re-encrypt secrets with recipient drift
+himitsu sync --prefer local # settle a conflict by keeping your value (or `remote`)
 ```
+
+When both sides have new commits, your edits are re-applied on top of the
+remote's and encrypted for its current recipients, so an edit made before
+pulling someone's rekey is kept. If a secret's value was changed on both sides,
+sync changes nothing in that store and exits non-zero until you pass `--prefer`.
+
+Do not merge or rebase a store with plain git. Git merges ciphertext line by
+line, and under `pull.rebase` the "ours" in `git pull -X ours` is the *remote*
+side: local edits are dropped.
 
 See [Sync & Store Health](#sync--store-health) for the auto-commit / auto-push
 behavior, `--no-push`, and the `auto_pull` config switch.
@@ -902,7 +913,7 @@ clean for you.
   mutation without `--no-push` will flush everything. If the push fails, the
   command still succeeds and prints a warning: the commit exists only on this
   machine until `himitsu sync` delivers it.
-- **Explicit rekey.** `himitsu sync` pulls only. Pass `--rekey` after a
+- **Explicit rekey.** `himitsu sync` does not rekey. Pass `--rekey` after a
   recipient or policy change; it rewrites only secrets with recipient drift.
   `himitsu rekey --force` intentionally rewrites every matched secret.
 - **Auto-pull (opt-in).** Set `auto_pull: true` (or `HIMITSU_AUTO_PULL=1`)

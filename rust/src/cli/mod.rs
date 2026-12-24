@@ -454,7 +454,7 @@ pub enum Command {
     /// Join a store by adding your own age key to its recipient list.
     Join(join::JoinArgs),
 
-    /// Sync stores: pull from git remote and optionally rekey recipient drift.
+    /// Sync stores: pull from the git remote, then push local commits.
     Sync(sync::SyncArgs),
 
     /// Search secrets across all known projects.

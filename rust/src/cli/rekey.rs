@@ -1,6 +1,10 @@
+use std::path::Path;
+
+use ::age::x25519::{Identity, Recipient};
 use clap::Args;
 
 use super::Context;
+use crate::crypto::secret_value::Decoded;
 use crate::crypto::{age, secret_value};
 use crate::error::{HimitsuError, Result};
 use crate::proto::SecretValue;
@@ -28,7 +32,6 @@ pub fn rekey_store(ctx: &Context, path_prefix: Option<&str>, force: bool) -> Res
     if recipients.is_empty() {
         return Err(HimitsuError::Recipient("no recipients found".into()));
     }
-    let recipient_names: Vec<String> = recipients.iter().map(ToString::to_string).collect();
 
     let all_paths = store::list_secrets(&ctx.store, None)?;
     let paths_to_process: Vec<String> = match path_prefix {
@@ -44,38 +47,62 @@ pub fn rekey_store(ctx: &Context, path_prefix: Option<&str>, force: bool) -> Res
 
     let mut count = 0;
     for path in &paths_to_process {
-        let mut current_recipients = store::read_secret_meta(&ctx.store, path)?.recipients;
-        current_recipients.sort();
-        current_recipients.dedup();
-        if !force && current_recipients == recipient_names {
+        if !force && is_current(&ctx.store, path, &recipients)? {
             continue;
         }
-        let payload = store::read_secret_payload(&ctx.store, path)?;
-        let plaintext = match age::decrypt_with_identities(&payload.ciphertext, &identities) {
-            Ok(plaintext) => plaintext,
-            Err(_) if payload.legacy_proto_envelope => payload.ciphertext,
-            Err(err) => return Err(err),
-        };
-        let decoded = secret_value::decode_with_legacy_environment(
-            &plaintext,
-            payload.legacy_environment.as_deref(),
-        );
-        let value = SecretValue {
-            data: decoded.data,
-            content_type: String::new(),
-            annotations: decoded.annotations,
-            totp: decoded.totp,
-            url: decoded.url,
-            expires_at: decoded.expires_at,
-            description: decoded.description,
-            env_key: decoded.env_key,
-            tags: decoded.tags,
-        };
-        let new_ciphertext = age::encrypt(&secret_value::encode(&value), &recipients)?;
-        store::write_secret(&ctx.store, path, &new_ciphertext)?;
+        let value = read_value(&ctx.store, path, &identities)?;
+        write_value(&ctx.store, path, value, &recipients)?;
         count += 1;
     }
     Ok(count)
+}
+
+/// Whether the recipients recorded in the secret at `path` are `recipients`.
+pub(super) fn is_current(store: &Path, path: &str, recipients: &[Recipient]) -> Result<bool> {
+    let mut recorded = store::read_secret_meta(store, path)?.recipients;
+    recorded.sort();
+    recorded.dedup();
+    Ok(recipients.iter().map(ToString::to_string).eq(recorded))
+}
+
+/// Decrypt the current value of the secret at `path`.
+pub(super) fn read_value(store: &Path, path: &str, identities: &[Identity]) -> Result<Decoded> {
+    let payload = store::read_secret_payload(store, path)?;
+    let plaintext = match age::decrypt_with_identities(&payload.ciphertext, identities) {
+        Ok(plaintext) => plaintext,
+        Err(_) if payload.legacy_proto_envelope => payload.ciphertext,
+        Err(HimitsuError::DecryptionFailed(e)) => {
+            return Err(HimitsuError::DecryptionFailed(format!("{path}: {e}")));
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(secret_value::decode_with_legacy_environment(
+        &plaintext,
+        payload.legacy_environment.as_deref(),
+    ))
+}
+
+/// Encrypt `value` to `recipients` and write it as the newest version of the
+/// secret at `path`.
+pub(super) fn write_value(
+    store: &Path,
+    path: &str,
+    value: Decoded,
+    recipients: &[Recipient],
+) -> Result<()> {
+    let value = SecretValue {
+        data: value.data,
+        content_type: String::new(),
+        annotations: value.annotations,
+        totp: value.totp,
+        url: value.url,
+        expires_at: value.expires_at,
+        description: value.description,
+        env_key: value.env_key,
+        tags: value.tags,
+    };
+    let ciphertext = age::encrypt(&secret_value::encode(&value), recipients)?;
+    store::write_secret(store, path, &ciphertext)
 }
 
 pub fn run(args: RekeyArgs, ctx: &Context) -> Result<()> {

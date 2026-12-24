@@ -68,6 +68,14 @@ pub enum HimitsuError {
     #[error("committed locally but not pushed: {0}")]
     NotPushed(String),
 
+    /// Secrets (or store files) that changed both here and on the remote.
+    #[error(
+        "changed both here and on the remote: {}. Nothing was synced; \
+         keep one side with `himitsu sync --prefer local` or `--prefer remote`",
+        .0.join(", ")
+    )]
+    SyncConflict(Vec<String>),
+
     // ── Output generation & external tooling ────────────────────────────
     #[error("generate error: {0}")]
     GenerateError(String),

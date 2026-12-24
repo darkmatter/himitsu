@@ -842,18 +842,16 @@ impl SearchView {
     }
 
     fn run_sync(&mut self) -> SearchAction {
-        use crate::cli::store_ops;
+        use crate::cli::{store_ops, sync};
 
-        if let Err(e) = crate::git::pull(&self.active_context().store) {
-            return SearchAction::CommandFailed(format!("sync pull failed: {e}"));
-        }
-        match store_ops::rekey(self.active_context(), None) {
-            Ok(n) => {
-                self.recollect();
-                self.health = check_store_health(self.active_context());
-                SearchAction::Synced(format!("pulled, {n} secret(s) rekeyed"))
-            }
-            Err(e) => SearchAction::CommandFailed(format!("sync rekey failed: {e}")),
+        let ctx = self.active_context();
+        let synced = sync::sync_store(ctx, None)
+            .and_then(|summary| Ok((summary, store_ops::rekey(ctx, None)?)));
+        self.recollect();
+        self.health = check_store_health(self.active_context());
+        match synced {
+            Ok((summary, n)) => SearchAction::Synced(format!("{summary}, {n} secret(s) rekeyed")),
+            Err(e) => SearchAction::CommandFailed(format!("sync failed: {e}")),
         }
     }
 

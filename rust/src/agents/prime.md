@@ -11,7 +11,10 @@ himitsu get <path>                         # Decrypt and print
 himitsu ls [prefix]                        # Browse secrets by path
 himitsu search <query>                     # Fuzzy search across stores
 himitsu exec <ref> -- <cmd>                # Run with secrets as env vars
+himitsu sync                               # Pull, keep local edits, push
 ```
+
+Never run `git pull`, `git merge` or `git rebase` in a store: git can silently drop or corrupt secrets. Use `himitsu sync`.
 
 ### Exec Ref Formats
 

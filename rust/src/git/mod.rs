@@ -122,11 +122,6 @@ pub fn push(cwd: &Path) -> Result<String> {
     run(&["push"], cwd)
 }
 
-/// Pull from the remote origin.
-pub fn pull(cwd: &Path) -> Result<String> {
-    run(&["pull"], cwd)
-}
-
 /// Fetch origin and update the working tree to the remote default branch.
 ///
 /// Uses a normal fast-forward pull when an upstream is configured. For local
