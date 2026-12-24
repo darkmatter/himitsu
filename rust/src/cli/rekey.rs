@@ -102,7 +102,7 @@ pub(super) fn write_value(
         tags: value.tags,
     };
     let ciphertext = age::encrypt(&secret_value::encode(&value), recipients)?;
-    store::write_secret(store, path, &ciphertext)
+    store::write_secret(store, path, &ciphertext, recipients)
 }
 
 pub fn run(args: RekeyArgs, ctx: &Context) -> Result<()> {

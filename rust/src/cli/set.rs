@@ -152,7 +152,7 @@ pub(super) fn encrypt_and_write(ctx: &Context, path: &str, sv: &SecretValue) -> 
 
     let plaintext = secret_value::encode(sv);
     let ciphertext = age::encrypt(&plaintext, &recipients)?;
-    store::write_secret(&effective_store, &secret_path, &ciphertext)?;
+    store::write_secret(&effective_store, &secret_path, &ciphertext, &recipients)?;
 
     Ok(secret_path)
 }
