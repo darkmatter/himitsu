@@ -1385,6 +1385,7 @@ s3cret";
             ..ctx.clone()
         };
         let sv = SecretValue::default();
+        store::delete_secret(&ctx.store, &path).unwrap();
         crate::cli::store_ops::set_secret(&in_project, &path, &sv).unwrap();
 
         let mut view =

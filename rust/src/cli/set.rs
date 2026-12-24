@@ -143,9 +143,17 @@ pub(super) fn encrypt_and_write(ctx: &Context, path: &str, sv: &SecretValue) -> 
         (ctx.store.clone(), path, ctx.recipients_path.as_deref())
     };
 
-    // Outside of a project, a secret that is for one stays with it.
+    // A secret stays with whom it is for. If these are not the recipients of the
+    // project in use, one or the other would be a surprise, so the user has to say.
     let meta = store::read_secret_meta(&effective_store, &secret_path)?;
-    let project_path = recipients_path_override.or(meta.project_recipients_path.as_deref());
+    let in_use = recipients_path_override;
+    let project_path = meta.written_for().unwrap_or(in_use);
+    if in_use.is_some() && in_use != project_path {
+        return Err(HimitsuError::Recipient(format!(
+            "{secret_path} is not for the recipients of this project. Set it outside of the \
+             project, or give it to them first: `himitsu --project rekey --force {secret_path}`"
+        )));
+    }
     let recipients = age::collect_recipients(&effective_store, project_path)?;
     if recipients.is_empty() {
         return Err(HimitsuError::Recipient(
