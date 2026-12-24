@@ -42,9 +42,11 @@ impl<'a> IdentityResolver<'a> {
     /// Load every available identity: the primary key plus any SOPS age keys
     /// discoverable in the store's recipients directory.
     pub fn load_all(&self) -> Result<Vec<::age::x25519::Identity>> {
-        let rdir =
-            crate::remote::store::recipients_dir_with_override(self.store, self.recipients_path);
-        let recipients_dir = if rdir.exists() { Some(rdir) } else { None };
+        // A store config that does not parse must not keep its secrets from being read.
+        let recipients_dir =
+            crate::remote::store::recipients_dir_with_override(self.store, self.recipients_path)
+                .ok()
+                .filter(|dir| dir.exists());
         crate::crypto::keystore::load_identities(
             self.key_provider,
             self.data_dir,

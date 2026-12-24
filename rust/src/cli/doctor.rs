@@ -22,7 +22,7 @@ pub fn run(_args: DoctorArgs, ctx: &Context) -> Result<()> {
 
     // ── IDENTITIES ──────────────────────────────────────────────────────────
     println!("IDENTITIES");
-    let rdir = rstore::recipients_dir_with_override(&ctx.store, ctx.recipients_path.as_deref());
+    let rdir = rstore::recipients_dir_with_override(&ctx.store, ctx.recipients_path.as_deref())?;
     let recipient_map = collect_recipient_map(&rdir); // name → pubkey
 
     let loaded_pubkeys: Vec<String> = ctx
