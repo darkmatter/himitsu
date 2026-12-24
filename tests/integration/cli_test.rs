@@ -3355,6 +3355,26 @@ fn registering_a_store_again_keeps_unpushed_commits() {
     mac.assert_reads("prod/ADDED", "added");
 }
 
+/// himitsu turns a store folder that is not a git repo into one. The commit that
+/// does so holds every secret the folder had.
+#[test]
+fn registering_a_store_keeps_secrets_older_than_its_git_repo() {
+    let (bare, mac, _other) = two_machines();
+    mac.run(&["set", "prod/ADDED", "added", "--no-push"])
+        .success();
+    std::fs::remove_dir_all(mac.store().join(".git")).unwrap();
+    mac.run(&["git", "status"]).success();
+
+    let url = bare.path().to_string_lossy();
+    let add = ["remote", "add", "acme/vault", "--url", &url];
+    for command in [&add[..], &["sync"]] {
+        mac.run(command)
+            .failure()
+            .stderr(predicate::str::contains("not created from origin"));
+        mac.assert_reads("prod/ADDED", "added");
+    }
+}
+
 // ============ read / write tests ============
 
 #[test]

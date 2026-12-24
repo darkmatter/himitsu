@@ -161,6 +161,8 @@ pub fn sync_store(ctx: &Context, prefer: Option<Side>) -> Result<String> {
         Ok(base) if ahead > 0 && count(&format!("HEAD..{upstream}")) > 0 => {
             reapply_local_changes(ctx, base.trim(), &upstream, prefer)?;
         }
+        // Not created from this remote: only an unused store can take it over.
+        Err(_) if ahead > 0 => git::pull_or_checkout_origin(cwd)?,
         _ => {
             let args = [
                 "pull",
