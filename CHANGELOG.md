@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Proto fields `SecretEntry.environment`, `SecretEnvelope.environment`, `StoreManifest.environments`: marked `[deprecated = true]`. Writing these fields is disabled. A follow-up release will replace them with `reserved`. Rollback to a pre-migration binary is NOT supported once secrets have been re-encrypted by the new binary.
 
 ### Fixed
+- `himitsu exec --tag <TAG> -- <cmd>` no longer needs a ref. The tags alone select the secrets, the same as `tag:<TAG>`.
 - `himitsu join` now reads `key.pub`, so joining a store no longer requires the private key to be on disk.
 - `himitsu exec` now correctly exits 1 when a selector matches no secrets.
 - All secret-path subcommands (`get`, `read`, `set`, `write`, `ls`, `rekey`, `exec`) now emit `himitsu __complete-paths --fuzzy` in generated shell completions; previously `exec` was explicitly excluded from fuzzy matching

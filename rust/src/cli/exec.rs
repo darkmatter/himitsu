@@ -10,7 +10,8 @@
 //!   6. `tag:A,tag:B` — OR across groups (union)
 //!
 //! `--tag <T>` flags are treated as additional AND filters on top of the
-//! selector, providing backward-compatible tag filtering.
+//! selector, providing backward-compatible tag filtering. Without a `<REF>`
+//! they are the selection: `--tag A --tag B` means `tag:A+tag:B`.
 //!
 //! Conflicts (two secrets resolving to the same env-var name) are a hard
 //! error: a half-injected env is more confusing than a clear failure.
@@ -39,11 +40,14 @@ pub struct ExecArgs {
     ///
     /// The union of all refs is injected. An env-var resolving to different
     /// values via different refs is a hard error.
-    #[arg(value_name = "REF", required = true, num_args = 1..)]
+    ///
+    /// Leave it out to select by `--tag` alone.
+    #[arg(value_name = "REF", required_unless_present = "tags", num_args = 1..)]
     pub refs: Vec<String>,
 
     /// Filter resolved secrets by tag. Repeat for AND-semantics. Secrets
-    /// missing any required tag are dropped before injection.
+    /// missing any required tag are dropped before injection. With no REF,
+    /// every secret carrying the tags is injected.
     #[arg(long = "tag", value_name = "TAG")]
     pub tags: Vec<String>,
 
@@ -65,7 +69,15 @@ pub fn run(args: ExecArgs, ctx: &Context) -> Result<()> {
         })?;
     }
 
-    for ref_str in &args.refs {
+    let by_tag_alone = args.refs.is_empty();
+    let refs = if by_tag_alone {
+        let tag_tokens: Vec<String> = args.tags.iter().map(|t| format!("tag:{t}")).collect();
+        vec![tag_tokens.join("+")]
+    } else {
+        args.refs
+    };
+
+    for ref_str in &refs {
         if let Some(warning) = warn_if_shell_expanded(ref_str) {
             eprintln!("{warning}");
         }
@@ -97,8 +109,14 @@ pub fn run(args: ExecArgs, ctx: &Context) -> Result<()> {
     // secret); different values are a hard conflict.
     let mut env_map: BTreeMap<String, String> = BTreeMap::new();
     let mut first_source: BTreeMap<String, String> = BTreeMap::new();
-    for ref_str in &args.refs {
-        let resolved = match outputs.env_map(ref_str, &args.tags)? {
+    for ref_str in &refs {
+        // An output may be named like a tag selector, so `--tag` skips the labels.
+        let output = if by_tag_alone {
+            None
+        } else {
+            outputs.env_map(ref_str, &args.tags)?
+        };
+        let resolved = match output {
             Some(map) => map,
             None => resolve_selector_env(ctx, ref_str, &args.tags)?,
         };
