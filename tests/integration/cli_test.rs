@@ -3411,6 +3411,32 @@ fn sync_keeps_an_old_format_secret_deleted() {
 }
 
 #[test]
+#[allow(deprecated)]
+fn sync_tells_a_rekey_of_an_old_envelope_from_an_edit() {
+    let (_bare, mac, other) = two_machines();
+    let envelope = proto::SecretEnvelope {
+        version: 1,
+        environment: "prod".into(),
+        ciphertext: proto::SecretValue {
+            data: b"old".to_vec(),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        ..Default::default()
+    };
+    let file = mac.store().join(".himitsu/secrets/prod/OLD.age");
+    std::fs::write(file, envelope.encode_to_vec()).unwrap();
+    mac.run(&["sync"]).success();
+    other.run(&["sync"]).success();
+
+    other.run(&["rekey", "--force"]).success();
+    mac.run(&["set", "prod/OLD", "new"]).success();
+    mac.run(&["sync"]).success();
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/OLD", "new");
+}
+
+#[test]
 fn sync_stops_when_both_machines_changed_a_secret() {
     let (_bare, mac, other) = two_machines();
     other.run(&["set", "prod/API_KEY", "theirs"]).success();
