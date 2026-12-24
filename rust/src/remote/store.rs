@@ -149,6 +149,8 @@ impl SecretMeta {
 pub struct SecretPayload {
     pub ciphertext: Vec<u8>,
     pub legacy_environment: Option<String>,
+    /// Set if `ciphertext` is from a proto envelope that holds the value as it is,
+    /// without encryption.
     pub legacy_proto_envelope: bool,
 }
 
@@ -336,10 +338,10 @@ pub fn read_secret_payload(store: &Path, secret_path: &str) -> Result<SecretPayl
             && !envelope.ciphertext.is_empty()
         {
             return Ok(SecretPayload {
-                ciphertext: envelope.ciphertext,
                 legacy_environment: (!envelope.environment.is_empty())
                     .then_some(envelope.environment),
-                legacy_proto_envelope: true,
+                legacy_proto_envelope: !envelope.ciphertext.starts_with(b"age-encryption.org/"),
+                ciphertext: envelope.ciphertext,
             });
         }
         return Ok(SecretPayload {
