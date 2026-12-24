@@ -3722,6 +3722,27 @@ fn sync_of_a_store_that_is_not_here_fails() {
 }
 
 #[test]
+#[allow(deprecated)]
+fn an_old_envelope_for_someone_else_is_not_read_as_its_ciphertext() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let (bare, mac, _other) = two_machines();
+    let value = mac.ciphertext("prod/API_KEY");
+    let value = value.strip_prefix("ENC[age,").unwrap();
+    let envelope = proto::SecretEnvelope {
+        version: 1,
+        ciphertext: STANDARD.decode(value.strip_suffix(']').unwrap()).unwrap(),
+        ..Default::default()
+    };
+    let file = mac.store().join(".himitsu/secrets/prod/OLD.age");
+    std::fs::write(file, envelope.encode_to_vec()).unwrap();
+    mac.run(&["sync"]).success();
+    mac.assert_reads("prod/OLD", "old");
+
+    let outsider = Machine::new(&bare);
+    outsider.run(&["read", "prod/OLD"]).failure();
+}
+
+#[test]
 fn a_submodule_that_could_not_be_updated_is_not_taken_back() {
     let (bare, mac, other) = two_machines();
     let shared = TempDir::new().unwrap();
