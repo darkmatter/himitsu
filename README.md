@@ -931,14 +931,16 @@ the following states:
 | State          | Meaning                                                              |
 |----------------|----------------------------------------------------------------------|
 | `synced`       | Local checkout matches the remote tracking branch.                   |
-| `behind N`     | Tracking branch is ahead of local by N commits -- run `himitsu sync`.|
+| `N behind`     | Tracking branch is ahead of local by N commits -- run `himitsu sync`.|
 | `N not pushed` | Local has N commits the remote lacks -- run `himitsu sync`.          |
 | `dirty`        | Working tree has uncommitted changes (rare; usually a manual edit).  |
-| `behind+dirty` | Both behind remote AND has local changes.                            |
 | `no remote`    | Repo exists but no remote -- run `himitsu remote add <slug>`.        |
 | `not pushed`   | Remote configured, tracking branch missing -- run `himitsu git push -u origin main`. |
 | `not git`      | Store directory is not a git repo (init bug, almost never happens).  |
 | `unknown`      | Status couldn't be determined; treat as a hint to investigate.       |
+
+`N behind`, `N not pushed` and `dirty` can apply together, as in
+`2 behind + 1 not pushed`.
 
 ## Demo & Recordings
 
