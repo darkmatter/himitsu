@@ -620,7 +620,9 @@ himitsu sync --prefer local # settle a conflict by keeping your value (or `remot
 himitsu --project sync      # sync the project's store
 ```
 
-`--project`, `--remote` and `--store` limit sync to the store they select.
+`--project`, `--remote` and `--store` limit sync to the store they select. The
+first two clone it if it is not here yet, as they do for every command. A store
+that you name as the argument has to be checked out already.
 
 When both sides have new commits, your edits are re-applied on top of the
 remote's and encrypted for the current recipients, so an edit made before

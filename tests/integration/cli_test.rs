@@ -3746,6 +3746,26 @@ fn sync_of_a_store_that_is_not_here_fails() {
 }
 
 #[test]
+fn sync_of_two_different_stores_fails() {
+    let (_bare, mac, _other) = two_machines();
+    let second = TempDir::new().unwrap();
+    git_in(second.path(), &["init", "--bare", "-b", "main"]);
+    let url = second.path().to_string_lossy();
+    mac.run(&["init", "--name", "acme/second", "--url", &url])
+        .success();
+    mac.run(&["-r", "acme/second", "sync", "acme/vault"])
+        .failure()
+        .stderr(predicate::str::contains("acme/vault"));
+    let path = mac.store();
+    for select in [["-r", "acme/vault"], ["--store", path.to_str().unwrap()]] {
+        let synced = mac.run(&[&select[..], &["sync", "acme/vault"]].concat());
+        synced.success();
+        let synced = mac.run(&[&select[..], &["sync"]].concat());
+        synced.success().stdout("acme/vault: pulled\n");
+    }
+}
+
+#[test]
 fn sync_does_not_bring_back_a_branch_deleted_on_origin() {
     let (bare, mac, other) = two_machines();
     other.run(&["set", "prod/OTHER", "x"]).success();
