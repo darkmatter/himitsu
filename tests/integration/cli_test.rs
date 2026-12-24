@@ -3606,6 +3606,30 @@ fn sync_tells_a_rekey_of_an_old_envelope_from_an_edit() {
 }
 
 #[test]
+fn sync_can_be_settled_by_a_machine_that_has_no_access_yet() {
+    let (bare, mac, _other) = two_machines();
+    let laptop = Machine::new(&bare);
+    mac.run(&["set", "prod/API_KEY", "theirs"]).success();
+    // Neither of these gets through: the remote has moved on.
+    laptop.run(&["join", "--name", "laptop"]).success();
+    laptop.run(&["set", "prod/API_KEY", "mine"]).success();
+
+    // It can read neither the value it replaced nor the remote's.
+    laptop
+        .run(&["sync"])
+        .failure()
+        .stderr(predicate::str::contains("--prefer"));
+    laptop.run(&["sync", "--prefer", "remote"]).success();
+    laptop.run(&["read", "prod/API_KEY"]).failure();
+
+    // Its key has arrived, so another machine can let it in.
+    mac.run(&["sync"]).success();
+    mac.run(&["rekey"]).success();
+    laptop.run(&["sync"]).success();
+    laptop.assert_reads("prod/API_KEY", "theirs");
+}
+
+#[test]
 fn sync_stops_when_both_machines_changed_a_secret() {
     let (_bare, mac, other) = two_machines();
     other.run(&["set", "prod/API_KEY", "theirs"]).success();
