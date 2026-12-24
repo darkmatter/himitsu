@@ -166,14 +166,15 @@ pub fn recipients_dir(store: &Path) -> PathBuf {
     store.join(".himitsu").join("recipients")
 }
 
-/// Path to the recipients directory of `store`: the one that its own config sets,
-/// or else `project_path`, which the project in use sets, or else the default.
+/// Path to the recipients directory in `store`: `project_path`, which a project
+/// sets for its own secrets, or else the one that the store's config sets, or else
+/// the default.
 pub fn recipients_dir_with_override(store: &Path, project_path: Option<&str>) -> Result<PathBuf> {
+    if let Some(path) = project_path {
+        return Ok(store.join(path));
+    }
     let own = load_store_config(store)?.recipients_path;
-    Ok(match own.as_deref().or(project_path) {
-        Some(path) => store.join(path),
-        None => recipients_dir(store),
-    })
+    Ok(own.map_or_else(|| recipients_dir(store), |path| store.join(path)))
 }
 
 /// Path to the store's own config file.
@@ -834,10 +835,10 @@ mod tests {
         let dir = |project| recipients_dir_with_override(tmp.path(), project).unwrap();
         assert_eq!(dir(Some("project")), tmp.path().join("project"));
 
-        // The store's own setting wins over the project's.
+        // The project's setting wins over the store's own.
         std::fs::create_dir(tmp.path().join(".himitsu")).unwrap();
         std::fs::write(store_config_path(tmp.path()), "recipients_path: own\n").unwrap();
-        assert_eq!(dir(Some("project")), tmp.path().join("own"));
+        assert_eq!(dir(Some("project")), tmp.path().join("project"));
         assert_eq!(dir(None), tmp.path().join("own"));
     }
 

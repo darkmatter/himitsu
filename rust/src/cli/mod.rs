@@ -61,7 +61,7 @@ pub struct Context {
     /// Resolved store checkout path (may be empty if no store needed).
     pub store: PathBuf,
     /// The recipients directory within `store` that the project in use sets,
-    /// if there is one and it sets one. The store's own config wins over it:
+    /// if there is one and it sets one. It wins over the store's own:
     /// see [`crate::remote::store::recipients_dir_with_override`].
     pub recipients_path: Option<String>,
     /// Where the age private key lives. Resolved from `Config.key_provider`
