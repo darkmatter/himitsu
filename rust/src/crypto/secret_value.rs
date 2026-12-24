@@ -36,8 +36,6 @@ pub struct Decoded {
     /// Free-form tags for filtering and env composition. Empty when unset.
     /// See [`crate::crypto::tags::validate_tag`] for the grammar.
     pub tags: Vec<String>,
-    /// Whether a legacy envelope environment field was present and valid.
-    pub legacy_environment_detected: bool,
 }
 
 impl Decoded {
@@ -100,7 +98,7 @@ fn decoded_from_secret_value(sv: SecretValue, legacy_environment: Option<&str>) 
         ..
     } = sv;
 
-    let legacy_environment_detected = fold_legacy_environment(&mut tags, legacy_environment);
+    fold_legacy_environment(&mut tags, legacy_environment);
 
     Decoded {
         data,
@@ -111,13 +109,12 @@ fn decoded_from_secret_value(sv: SecretValue, legacy_environment: Option<&str>) 
         expires_at,
         annotations,
         tags,
-        legacy_environment_detected,
     }
 }
 
-fn fold_legacy_environment(tags: &mut Vec<String>, legacy_environment: Option<&str>) -> bool {
+fn fold_legacy_environment(tags: &mut Vec<String>, legacy_environment: Option<&str>) {
     let Some(env_val) = legacy_environment.filter(|env| !env.is_empty()) else {
-        return false;
+        return;
     };
 
     if validate_tag(env_val).is_err() {
@@ -125,13 +122,12 @@ fn fold_legacy_environment(tags: &mut Vec<String>, legacy_environment: Option<&s
             env_value = %env_val,
             "legacy environment field contains invalid tag characters; skipping fold"
         );
-        return false;
+        return;
     }
 
     if !tags.iter().any(|tag| tag == env_val) {
         tags.push(env_val.to_string());
     }
-    true
 }
 
 fn has_any_field(sv: &SecretValue) -> bool {
@@ -237,7 +233,6 @@ mod tests {
         };
         let d = decode_with_legacy_environment(&encode(&sv), Some("prod"));
         assert_eq!(d.tags, vec!["prod".to_string()]);
-        assert!(d.legacy_environment_detected);
     }
 
     #[test]
@@ -248,6 +243,5 @@ mod tests {
         };
         let d = decode_with_legacy_environment(&encode(&sv), Some("prod env"));
         assert!(d.tags.is_empty());
-        assert!(!d.legacy_environment_detected);
     }
 }

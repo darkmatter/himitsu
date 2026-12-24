@@ -351,7 +351,6 @@ impl SecretViewerView {
             expires_at: sv.expires_at,
             annotations: sv.annotations,
             tags: sv.tags,
-            legacy_environment_detected: false,
         });
         Ok(parsed.value)
     }
@@ -1386,7 +1385,6 @@ s3cret";
             expires_at: None,
             annotations,
             tags: vec!["pci".to_string(), "stripe".to_string()],
-            legacy_environment_detected: false,
         };
         let doc = render_edit_doc("prod/SECRET", &decoded);
         let parsed = parse_edit_doc(&doc).unwrap();
