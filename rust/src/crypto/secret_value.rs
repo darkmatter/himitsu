@@ -16,7 +16,7 @@ use crate::crypto::tags::validate_tag;
 use crate::proto::SecretValue;
 
 /// Decoded plaintext from an age envelope.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Decoded {
     /// The user-visible secret value (UTF-8 bytes for the common case).
     pub data: Vec<u8>,

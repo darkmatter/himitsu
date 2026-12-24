@@ -653,6 +653,68 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sync_command_keeps_an_edit_made_before_pulling_a_rekey() {
+        let fx = Fixture::new();
+        let alpha = fx.alpha_path.as_path();
+        let remote = fx._tmp.path().join("remote.git");
+        let other = fx._tmp.path().join("other");
+        let git = |args: &[&str], cwd: &std::path::Path| crate::git::run(args, cwd).unwrap();
+        let configure = |cwd: &std::path::Path| {
+            // With `pull.rebase`, a plain `git pull` would stop on a conflict
+            // and leave the store in the middle of a rebase.
+            let settings = [
+                ("user.email", "t@t"),
+                ("user.name", "t"),
+                ("pull.rebase", "true"),
+            ];
+            for (key, value) in settings {
+                git(&["config", key, value], cwd);
+            }
+        };
+
+        git(
+            &["init", "--bare", "-b", "main", remote.to_str().unwrap()],
+            alpha,
+        );
+        git(&["init", "-b", "main"], alpha);
+        configure(alpha);
+        git(&["add", "."], alpha);
+        git(&["commit", "-m", "seed"], alpha);
+        git(
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+            alpha,
+        );
+        git(&["push", "-u", "origin", "main"], alpha);
+        git(
+            &["clone", remote.to_str().unwrap(), other.to_str().unwrap()],
+            alpha,
+        );
+        configure(&other);
+
+        // Another machine re-encrypts the secret while this one changes it.
+        let recipients = hage::collect_recipients(alpha, None).unwrap();
+        write_encrypted_secret(&other, "prod/API_KEY", b"alpha-api", &[], &recipients);
+        git(&["commit", "-am", "rekey"], &other);
+        git(&["push"], &other);
+        write_encrypted_secret(alpha, "prod/API_KEY", b"edited", &[], &recipients);
+        git(&["commit", "-am", "edit"], alpha);
+
+        let mut h = TuiHarness::new(&fx.ctx);
+        h.press_ctrl('p');
+        h.type_str("sync");
+        h.press(KeyCode::Enter);
+        assert!(h.contains("pushed 1 local commit(s)"), "{}", h.rendered());
+
+        git(&["pull"], &other);
+        let ctx = Context {
+            store: other,
+            ..fx.ctx.clone()
+        };
+        let value = crate::cli::resolver::SecretResolver::resolve(&ctx, "prod/API_KEY").unwrap();
+        assert_eq!(value.data, b"edited");
+    }
+
     // ── Flow 4: configurable keybindings (hm-3cm) ──────────────────────
 
     /// The default keymap must preserve the historical behaviour: Ctrl+N

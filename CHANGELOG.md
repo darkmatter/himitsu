@@ -25,12 +25,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Made `himitsu sync` pull-only by default; rekeying now requires `--rekey` and rewrites only recipient-drifted secrets, while `himitsu rekey --force` rewrites every matched secret
 - Made `himitsu sync` skip commit and push for a store whose pull fails, continuing with remaining stores instead
+- `himitsu sync` pushes every local commit the remote lacks, and exits non-zero when a store could not be synced
 
 ### Deprecated
 - Proto fields `SecretEntry.environment`, `SecretEnvelope.environment`, `StoreManifest.environments`: marked `[deprecated = true]`. Writing these fields is disabled. A follow-up release will replace them with `reserved`. Rollback to a pre-migration binary is NOT supported once secrets have been re-encrypted by the new binary.
 
 ### Fixed
 - `himitsu exec --tag <TAG> -- <cmd>` no longer needs a ref. The tags alone select the secrets, the same as `tag:<TAG>`.
+- `himitsu sync` and the TUI's sync keep local edits when both sides have new commits. They used to give up, or leave the store in a half-finished rebase. Secrets are now compared by value, so an edit made before pulling a rekey survives and is encrypted for the current recipients. A secret whose value changed on both sides stops the sync; `--prefer local` or `--prefer remote` settles it.
 - `set`, `write`, `rekey` and every other mutation warn when their commit could not be pushed. `himitsu check` and the TUI header report such commits instead of "up to date" and "synced".
 - `himitsu join` now reads `key.pub`, so joining a store no longer requires the private key to be on disk.
 - `himitsu exec` now correctly exits 1 when a selector matches no secrets.
