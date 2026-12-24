@@ -149,11 +149,8 @@ fn current_branch(store: &Path) -> Result<String> {
 fn deliver(ctx: &Context) -> Result<()> {
     let branch = current_branch(&ctx.store)?;
     ctx.push_submodules(&ctx.store)?;
-    let refspec = format!("HEAD:refs/heads/{branch}");
-    let args = ["push", "--set-upstream", "origin", &refspec];
-    git::run(&args, &ctx.store)
-        .map_err(|e| HimitsuError::NotPushed(format!("{e}\n  Run `himitsu sync` again.")))?;
-    Ok(())
+    git::push_branch(&branch, &ctx.store)
+        .map_err(|e| HimitsuError::NotPushed(format!("{e}\n  Run `himitsu sync` again.")))
 }
 
 fn pull_and_push(ctx: &Context, prefer: Option<Side>) -> Result<String> {
@@ -168,31 +165,21 @@ fn pull_and_push(ctx: &Context, prefer: Option<Side>) -> Result<String> {
         ));
     }
     let branch = current_branch(cwd)?;
-    let upstream = format!("origin/{branch}");
 
     // Pending changes (e.g. from a rekey that was interrupted) are synced like
     // any other local commit.
     ctx.commit("himitsu sync: pending changes")?;
-    // Without `--prune`, a branch that is gone from origin still seems to be there.
-    git::run(&["fetch", "--quiet", "--prune", "origin"], cwd)?;
+    let upstream = git::fetch_branch(&branch, cwd)?;
     let head = git::branch_tip(&branch, cwd)?;
 
-    if git::run(&["rev-parse", "--verify", &upstream], cwd).is_err() {
-        // An empty remote is seeded, also one that was emptied: a store can be
-        // restored like that. On one that has other branches, ours would be a
-        // branch nobody pulls.
-        if !git::run(&["ls-remote", "--heads", "origin"], cwd)?.is_empty() {
-            return Err(HimitsuError::Git(format!(
-                "origin has no branch named {branch}"
-            )));
-        }
+    let Some(upstream) = upstream else {
         let Some(head) = head else {
             return Ok("skipped pull".to_string());
         };
         let ahead = git::count_commits(&head, cwd)?;
         deliver(ctx)?;
         return Ok(format!("skipped pull, pushed {ahead} local commit(s)"));
-    }
+    };
 
     let (ahead, behind) = match &head {
         Some(head) => (
@@ -202,7 +189,8 @@ fn pull_and_push(ctx: &Context, prefer: Option<Side>) -> Result<String> {
         None => (0, 0),
     };
     // The last commit in the log of what origin was at that this store has too.
-    let last = ["merge-base", "--fork-point", &upstream, "HEAD"];
+    let origin_ref = git::origin_ref(&branch);
+    let last = ["merge-base", "--fork-point", &origin_ref, "HEAD"];
     if let Ok(last) = git::run(&last, cwd) {
         let gone = git::count_commits(&format!("{upstream}..{}", last.trim()), cwd)?;
         if gone > 0 {
@@ -218,7 +206,7 @@ fn pull_and_push(ctx: &Context, prefer: Option<Side>) -> Result<String> {
             "--ff-only",
             "--recurse-submodules",
             "origin",
-            &branch,
+            &format!("refs/heads/{branch}"),
         ];
         git::run(&args, cwd)?;
         if ahead == 0 {

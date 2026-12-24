@@ -3819,12 +3819,34 @@ fn sync_does_not_bring_back_a_branch_deleted_on_origin() {
     mac.run(&["set", "prod/API_KEY", "new"]).success();
     git_in(bare.path(), &["branch", "-m", "main", "trunk"]);
 
-    mac.run(&["sync"])
-        .failure()
-        .stderr(predicate::str::contains("no branch named main"));
-    let branches = git_in(bare.path(), &["branch", "--format=%(refname:short)"]);
-    assert_eq!(String::from_utf8(branches.stdout).unwrap(), "trunk\n");
-    mac.assert_reads("prod/API_KEY", "new");
+    let refuses = |branches: &[u8]| {
+        mac.run(&["sync"])
+            .failure()
+            .stderr(predicate::str::contains(
+                "no longer has a branch named main",
+            ));
+        let left = git_in(bare.path(), &["branch", "--format=%(refname:short)"]);
+        assert_eq!(left.stdout, branches);
+        mac.assert_reads("prod/API_KEY", "new");
+    };
+    refuses(b"trunk\n");
+    git_in(bare.path(), &["update-ref", "-d", "refs/heads/trunk"]);
+    refuses(b"");
+}
+
+#[test]
+fn sync_does_not_take_a_tag_for_the_branch_on_origin() {
+    let (_bare, mac, other) = two_machines();
+    mac.run(&["set", "prod/DRAFT", "x", "--no-push"]).success();
+    mac.git(&["tag", "origin/main"]);
+    mac.git(&["reset", "--hard", "refs/remotes/origin/main"]);
+
+    other.run(&["set", "prod/OTHER", "x"]).success();
+    mac.run(&["set", "prod/API_KEY", "new"]).success();
+    mac.run(&["sync"]).success();
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "new");
+    other.run(&["read", "prod/DRAFT"]).failure();
 }
 
 #[test]

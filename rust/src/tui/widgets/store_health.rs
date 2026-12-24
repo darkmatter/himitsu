@@ -128,7 +128,7 @@ pub fn check_store_health(ctx: &Context) -> StoreHealth {
     }
 
     // Check remote tracking branch exists
-    let remote_ref = format!("origin/{branch}");
+    let remote_ref = git::origin_ref(&branch);
     if git::run(&["rev-parse", "--verify", &remote_ref], store_path).is_err() {
         return StoreHealth::NotPushed;
     }
