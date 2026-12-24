@@ -3161,6 +3161,200 @@ fn test_check_offline_skips_fetch() {
         .stdout(predicate::str::contains("myorg/offline"));
 }
 
+// ============ diverged store tests ============
+
+/// One machine: its own config, age key and checkout of `acme/vault`.
+struct Machine(TempDir);
+
+impl Machine {
+    /// Register the store at `bare`. `pull.rebase` is on because it changes what
+    /// plain `git pull` does, and himitsu must keep local edits either way.
+    fn new(bare: &TempDir) -> Self {
+        let machine = Self(TempDir::new().unwrap());
+        std::fs::write(
+            machine.0.path().join("gitconfig"),
+            "[user]\n\tname = Test\n\temail = test@example.com\n\
+             [init]\n\tdefaultBranch = main\n[pull]\n\trebase = true\n",
+        )
+        .unwrap();
+        machine.register(bare).success();
+        machine
+    }
+
+    fn register(&self, bare: &TempDir) -> assert_cmd::assert::Assert {
+        let url = bare.path().to_string_lossy();
+        self.run(&["init", "--name", "acme/vault", "--url", &url])
+    }
+
+    fn run(&self, args: &[&str]) -> assert_cmd::assert::Assert {
+        himitsu()
+            .env("HIMITSU_CONFIG", self.0.path().join("config.yaml"))
+            .env("GIT_CONFIG_GLOBAL", self.0.path().join("gitconfig"))
+            .args(args)
+            .assert()
+    }
+
+    fn assert_reads(&self, path: &str, value: &'static str) {
+        self.run(&["read", path]).success().stdout(value);
+    }
+
+    fn store(&self) -> PathBuf {
+        self.0.path().join("state/stores/acme/vault")
+    }
+
+    fn public_key(&self) -> String {
+        let key = std::fs::read_to_string(self.0.path().join("share/key.pub")).unwrap();
+        key.trim().to_string()
+    }
+}
+
+/// Two machines sharing one remote: both recipients, both up to date, with
+/// `prod/API_KEY` set to `old`.
+fn two_machines() -> (TempDir, Machine, Machine) {
+    let bare = TempDir::new().unwrap();
+    git_in(bare.path(), &["init", "--bare", "-b", "main"]);
+    let mac = Machine::new(&bare);
+    mac.run(&["set", "prod/API_KEY", "old"]).success();
+    let other = Machine::new(&bare);
+    other.run(&["join", "--name", "other"]).success();
+    mac.run(&["sync"]).success();
+    mac.run(&["rekey"]).success();
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "old");
+    (bare, mac, other)
+}
+
+fn git_in(dir: &Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn sync_keeps_edits_made_before_pulling_a_rekey() {
+    let (bare, mac, other) = two_machines();
+    let laptop = Machine::new(&bare);
+
+    // A rekey for a new recipient rewrites every secret on the remote.
+    let key = laptop.public_key();
+    other
+        .run(&["recipient", "add", "laptop", "--age-key", &key])
+        .success();
+    other.run(&["rekey"]).success();
+
+    mac.run(&["set", "prod/API_KEY", "new"]).success();
+    mac.run(&["set", "prod/ADDED", "added"]).success();
+    mac.run(&["sync"]).success();
+
+    // Both edits reached the remote, readable by the recipient added meanwhile.
+    laptop.run(&["sync"]).success();
+    for machine in [&mac, &laptop] {
+        machine.assert_reads("prod/API_KEY", "new");
+        machine.assert_reads("prod/ADDED", "added");
+    }
+}
+
+#[test]
+fn sync_does_not_publish_edits_to_a_removed_recipient() {
+    let (bare, mac, other) = two_machines();
+    let key = Machine::new(&bare).public_key();
+    other
+        .run(&["recipient", "add", "retired", "--age-key", &key])
+        .success();
+    other.run(&["rekey"]).success();
+    mac.run(&["sync"]).success();
+    other.run(&["recipient", "rm", "retired"]).success();
+    other.run(&["rekey"]).success();
+
+    // This checkout still lists the retired key, so it can decrypt this blob.
+    mac.run(&["set", "prod/API_KEY", "new"]).success();
+    let readable = git_in(
+        &mac.store(),
+        &["rev-parse", "HEAD:.himitsu/secrets/prod/API_KEY.yaml"],
+    );
+    let readable = String::from_utf8(readable.stdout).unwrap();
+    mac.run(&["sync"]).success();
+
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "new");
+    let on_remote = git_in(bare.path(), &["cat-file", "-e", readable.trim()]);
+    assert!(
+        !on_remote.status.success(),
+        "pushed a value the removed recipient can decrypt"
+    );
+}
+
+#[test]
+fn sync_stops_when_both_machines_changed_a_secret() {
+    let (_bare, mac, other) = two_machines();
+    other.run(&["set", "prod/API_KEY", "theirs"]).success();
+    mac.run(&["set", "prod/API_KEY", "mine"]).success();
+
+    mac.run(&["sync"])
+        .failure()
+        .stderr(predicate::str::contains("prod/API_KEY").and(predicate::str::contains("--prefer")));
+    mac.assert_reads("prod/API_KEY", "mine");
+
+    mac.run(&["sync", "--prefer", "local"]).success();
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "mine");
+
+    other.run(&["set", "prod/API_KEY", "theirs"]).success();
+    mac.run(&["set", "prod/API_KEY", "mine again"]).success();
+    mac.run(&["sync", "--prefer", "remote"]).success();
+    mac.assert_reads("prod/API_KEY", "theirs");
+}
+
+#[test]
+fn rejected_push_is_reported_until_sync_delivers_it() {
+    let (_bare, mac, other) = two_machines();
+    other.run(&["set", "prod/OTHER", "x"]).success();
+
+    mac.run(&["set", "prod/API_KEY", "new"]).success().stderr(
+        predicate::str::contains("not pushed").and(predicate::str::contains("himitsu sync")),
+    );
+    mac.run(&["check", "--offline"])
+        .success()
+        .stdout(predicate::str::contains("not pushed").and(predicate::str::contains("✓").not()));
+
+    mac.run(&["sync"]).success();
+    mac.run(&["check"])
+        .success()
+        .stdout(predicate::str::contains("up to date"));
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "new");
+}
+
+#[test]
+fn sync_pushes_commits_that_never_left_this_machine() {
+    let (_bare, mac, other) = two_machines();
+    mac.run(&["set", "prod/API_KEY", "new", "--no-push"])
+        .success();
+    mac.run(&["sync"]).success();
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "new");
+}
+
+#[test]
+fn registering_a_store_again_keeps_unpushed_commits() {
+    let (bare, mac, other) = two_machines();
+    other.run(&["set", "prod/OTHER", "x"]).success();
+    mac.run(&["set", "prod/API_KEY", "new"]).success();
+    mac.run(&["set", "prod/ADDED", "added"]).success();
+
+    mac.register(&bare)
+        .success()
+        .stderr(predicate::str::contains("himitsu sync"));
+    mac.run(&["remote", "add", "acme/vault"])
+        .failure()
+        .stderr(predicate::str::contains("himitsu sync"));
+
+    mac.assert_reads("prod/API_KEY", "new");
+    mac.assert_reads("prod/ADDED", "added");
+}
+
 // ============ read / write tests ============
 
 #[test]
