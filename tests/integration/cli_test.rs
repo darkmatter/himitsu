@@ -3721,6 +3721,68 @@ fn sync_of_a_store_that_is_not_here_fails() {
         .stderr(predicate::str::contains("acme/missing"));
 }
 
+/// A change that himitsu does not make itself, to a file in the store.
+#[cfg(unix)]
+fn assert_sync_refuses(change: impl Fn(&Path)) {
+    let (_bare, mac, other) = two_machines();
+    other.run(&["set", "prod/OTHER", "x"]).success();
+    change(&mac.store().join(".himitsu"));
+    mac.git(&["add", "-A"]);
+    mac.git(&["commit", "-m", "by hand"]);
+    mac.run(&["sync"])
+        .failure()
+        .stderr(predicate::str::contains("with git first"));
+    let subject = git_in(&mac.store(), &["log", "-1", "--format=%s"]);
+    assert_eq!(subject.stdout, b"by hand\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_refuses_a_change_of_mode_or_type() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    assert_sync_refuses(|store| {
+        let key = store.join("recipients/self.pub");
+        std::fs::set_permissions(key, std::fs::Permissions::from_mode(0o755)).unwrap();
+    });
+    assert_sync_refuses(|store| {
+        let recipients = store.join("recipients");
+        std::fs::rename(recipients.join("self.pub"), store.join("self.pub")).unwrap();
+        symlink("../self.pub", recipients.join("self.pub")).unwrap();
+    });
+}
+
+// macOS has no file names that are not UTF-8.
+#[cfg(target_os = "linux")]
+#[test]
+fn sync_refuses_a_file_name_that_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    assert_sync_refuses(|store| {
+        let name = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+        std::fs::write(store.join(name), "note").unwrap();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_does_not_follow_a_link_from_the_remote() {
+    let (_bare, mac, other) = two_machines();
+    let outside = TempDir::new().unwrap();
+    let file = outside.path().join("API_KEY.yaml");
+    let folder = other.store().join(".himitsu/secrets/prod");
+    std::fs::copy(folder.join("API_KEY.yaml"), &file).unwrap();
+    let before = std::fs::read(&file).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &folder).unwrap();
+    other.run(&["sync"]).success();
+
+    mac.run(&["set", "prod/API_KEY", "new"]).success();
+    mac.run(&["sync", "--prefer", "local"])
+        .failure()
+        .stderr(predicate::str::contains("link"));
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    mac.assert_reads("prod/API_KEY", "new");
+}
+
 #[test]
 #[allow(deprecated)]
 fn an_old_envelope_for_someone_else_is_not_read_as_its_ciphertext() {
