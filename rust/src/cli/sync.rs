@@ -7,7 +7,7 @@ use clap::{Args, ValueEnum};
 use super::rekey::{Rekeyed, Scope};
 use super::{Context, rekey, search};
 use crate::config;
-use crate::crypto::age;
+use crate::crypto::{age, keystore};
 use crate::error::{HimitsuError, Result};
 use crate::git;
 use crate::remote::store;
@@ -305,7 +305,10 @@ fn merge_paths(
 
     // The recipients, and which folder lists them, are settled now. Secrets can
     // be encrypted to them.
-    let identities = ctx.load_identities()?;
+    //
+    // A key in the keychain is found by its public key. Between them, the two
+    // checkouts have every one that any version lists, in whichever folder.
+    let identities = keystore::load_identities(&ctx.key_provider, &ctx.data_dir, Some(scratch))?;
     let names: BTreeSet<&str> = changed
         .iter()
         .filter_map(|path| secret_name(path))
@@ -314,7 +317,7 @@ fn merge_paths(
     for name in names {
         match merge_secret(name, [before, local, next], &identities, prefer)? {
             Merged::Done => {}
-            Merged::Conflict => conflicts.push(name.to_string()),
+            Merged::Conflict(note) => conflicts.push(format!("{name}{note}")),
             Merged::Unclear => unclear.push(name.to_string()),
         }
     }
@@ -331,8 +334,8 @@ fn merge_paths(
 /// What came of carrying a secret over.
 enum Merged {
     Done,
-    /// It changed on both sides.
-    Conflict,
+    /// It changed on both sides. The note is for the user.
+    Conflict(&'static str),
     /// It would have to be encrypted again, and its file does not say for whom.
     Unclear,
 }
@@ -354,12 +357,18 @@ fn merge_secret(
         Err(HimitsuError::SecretNotFound(_)) => Ok(None),
         value => value.map(Some),
     };
-    let mut side = pick(&files(before)?, &files(local)?, &files(next)?);
-    if side.is_none() {
-        side = pick(&value(before)?, &value(local)?, &value(next)?).or(prefer);
-    }
-    let Some(side) = side else {
-        return Ok(Merged::Conflict);
+    let mut note = "";
+    let by_value = || match (value(local), value(next)) {
+        // This machine may have got access later than the base was written.
+        (Ok(mine), Ok(theirs)) => pick(&value(before).ok(), &Some(mine), &Some(theirs)),
+        _ => {
+            note = " (your key cannot read both versions)";
+            None
+        }
+    };
+    let by_file = pick(&files(before)?, &files(local)?, &files(next)?);
+    let Some(side) = by_file.or_else(by_value).or(prefer) else {
+        return Ok(Merged::Conflict(note));
     };
 
     // Whom a secret is for can change without its value, so that is settled
@@ -373,7 +382,7 @@ fn merge_secret(
     let (side, for_side) = match (for_side, prefer) {
         (Some(for_side), _) => (side, for_side),
         (None, Some(prefer)) => (prefer, prefer),
-        (None, None) => return Ok(Merged::Conflict),
+        (None, None) => return Ok(Merged::Conflict("")),
     };
     let written_for = match for_side {
         Side::Local => mine.written_for(),
@@ -382,9 +391,13 @@ fn merge_secret(
 
     let value = match (side, written_for) {
         (Side::Local, _) => value(local)?,
-        // The remote's file stays as it is if it does not say whom it is for.
+        // The remote's file stays as it is if it does not say whom it is for. So it
+        // does if this machine cannot read it: someone else has to encrypt it again.
         (Side::Remote, None) => return Ok(Merged::Done),
-        (Side::Remote, Some(_)) => value(next)?,
+        (Side::Remote, Some(_)) => match value(next) {
+            Ok(Some(value)) => Some(value),
+            _ => return Ok(Merged::Done),
+        },
     };
     let Some(value) = value else {
         // Deleted here, so there too: in whichever format it is, or both.
