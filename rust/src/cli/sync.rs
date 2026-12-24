@@ -118,11 +118,13 @@ pub fn sync_store(ctx: &Context, prefer: Option<Side>) -> Result<String> {
 /// [`sync_store`], then re-encrypt the secrets whose recipients have changed.
 pub fn sync_and_rekey(ctx: &Context, prefer: Option<Side>) -> Result<String> {
     let mut summary = sync_store(ctx, prefer)?;
+    // Origin is there too now.
+    let synced = git::branch_tip(&current_branch(&ctx.store)?, &ctx.store)?;
     let rekeyed = rekey::rekey_store(ctx, None, Scope::Known);
     // A rekey that stops half-way leaves whole files behind, so what it did is
     // delivered either way.
     if ctx.commit("himitsu sync: rekey")? {
-        deliver(ctx)?;
+        deliver(ctx, synced.as_deref())?;
     }
     let Rekeyed { count, left } = rekeyed?;
     summary += &format!(", {count} secret(s) rekeyed");
@@ -142,14 +144,15 @@ fn current_branch(store: &Path) -> Result<String> {
     }
 }
 
-/// Push the current branch to the one on origin that sync compares it with.
+/// Push the current branch to the one on origin that sync compares it with, which
+/// was at the commit `upstream` when it did, or not there.
 ///
 /// A plain `git push` can be configured to go to another remote, and fails when
 /// the branch tracks nothing, as after `git push origin main`.
-fn deliver(ctx: &Context) -> Result<()> {
+fn deliver(ctx: &Context, upstream: Option<&str>) -> Result<()> {
     let branch = current_branch(&ctx.store)?;
     ctx.push_submodules(&ctx.store)?;
-    git::push_branch(&branch, &ctx.store)
+    git::push_branch(&branch, upstream, &ctx.store)
         .map_err(|e| HimitsuError::NotPushed(format!("{e}\n  Run `himitsu sync` again.")))
 }
 
@@ -187,7 +190,7 @@ fn pull_and_push(ctx: &Context, prefer: Option<Side>) -> Result<String> {
             return Ok("skipped pull".to_string());
         };
         let ahead = git::count_commits(&head, cwd)?;
-        deliver(ctx)?;
+        deliver(ctx, None)?;
         return Ok(format!("skipped pull, pushed {ahead} local commit(s)"));
     };
 
@@ -211,18 +214,13 @@ fn pull_and_push(ctx: &Context, prefer: Option<Side>) -> Result<String> {
         }
     }
     let Some(head) = head.filter(|_| ahead > 0 && behind > 0) else {
-        let args = [
-            "pull",
-            "--ff-only",
-            "--recurse-submodules",
-            "origin",
-            &format!("refs/heads/{branch}"),
-        ];
-        git::run(&args, cwd)?;
+        // `git pull` would fetch again, and could get something else.
+        git::run(&["merge", "--ff-only", &upstream], cwd)?;
+        git::run(&["submodule", "update", "--recursive"], cwd)?;
         if ahead == 0 {
             return Ok("pulled".to_string());
         }
-        deliver(ctx)?;
+        deliver(ctx, Some(&upstream))?;
         return Ok(format!("pulled, pushed {ahead} local commit(s)"));
     };
 
@@ -236,7 +234,7 @@ fn pull_and_push(ctx: &Context, prefer: Option<Side>) -> Result<String> {
     if git::count_commits(&format!("{upstream}..HEAD"), cwd)? == 0 {
         return Ok("pulled".to_string());
     }
-    deliver(ctx)?;
+    deliver(ctx, Some(&upstream))?;
     Ok(format!(
         "pulled, re-applied {ahead} local commit(s) as one and pushed it"
     ))

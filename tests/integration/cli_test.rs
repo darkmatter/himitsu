@@ -3968,6 +3968,27 @@ fn sync_leaves_repos_that_are_not_stores_alone() {
 }
 
 #[test]
+fn sync_does_not_bring_back_commits_that_origin_drops_meanwhile() {
+    let (bare, mac, _other) = two_machines();
+    mac.run(&["set", "prod/GONE", "x"]).success();
+    mac.run(&["set", "prod/API_KEY", "new", "--no-push"])
+        .success();
+    // Origin drops the first of them right after it was asked what it has.
+    let before = git_in(bare.path(), &["rev-parse", "main~1"]).stdout;
+    let script = mac.0.path().join("upload-pack");
+    let drop = "update-ref refs/heads/main";
+    let before = String::from_utf8(before).unwrap();
+    let text = format!("git upload-pack \"$@\"\ngit -C \"$1\" {drop} {before}");
+    std::fs::write(&script, text).unwrap();
+    let script = format!("sh {}", script.display());
+    mac.git(&["config", "remote.origin.uploadpack", &script]);
+
+    mac.run(&["sync"]).failure();
+    let log = git_in(bare.path(), &["log", "--format=%s", "main"]);
+    assert!(!String::from_utf8(log.stdout).unwrap().contains("GONE"));
+}
+
+#[test]
 fn sync_carries_over_recipients_outside_the_himitsu_folder() {
     let (_bare, mac, other) = two_machines();
     let (store, team) = (mac.store(), mac.store().join("team"));

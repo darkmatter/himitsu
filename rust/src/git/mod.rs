@@ -178,24 +178,23 @@ pub fn fetch_branch(branch: &str, cwd: &Path) -> Result<Option<String>> {
 }
 
 /// Push the current commit to `branch` on origin, if that is still at the commit
-/// that was last fetched from it or pushed to it.
+/// `last`, or if it is not there and `last` is `None`.
 ///
 /// A plain push would bring back what origin has dropped since.
-pub fn push_branch(branch: &str, cwd: &Path) -> Result<()> {
-    let origin_ref = origin_ref(branch);
+pub fn push_branch(branch: &str, last: Option<&str>, cwd: &Path) -> Result<()> {
     let head = run(&["rev-parse", "HEAD"], cwd)?;
     let head = head.trim();
-    let last = tip(&origin_ref, cwd)?.unwrap_or_default();
-    if !last.is_empty() {
+    if let Some(last) = last {
         // The option below would let a push drop commits, if these were missing here.
-        run(&["merge-base", "--is-ancestor", &last, head], cwd)?;
+        run(&["merge-base", "--is-ancestor", last, head], cwd)?;
     }
+    let last = last.unwrap_or_default();
     let expected = format!("--force-with-lease=refs/heads/{branch}:{last}");
     let refspec = format!("{head}:refs/heads/{branch}");
     let args = ["push", CHECK_SUBMODULES, &expected, "origin", &refspec];
     run(&args, cwd)?;
     // So that a plain `git push` goes there too. The commits are there either way.
-    let _ = run(&["branch", "--set-upstream-to", &origin_ref], cwd);
+    let _ = run(&["branch", "--set-upstream-to", &origin_ref(branch)], cwd);
     Ok(())
 }
 
@@ -536,17 +535,17 @@ mod tests {
             (&["update-ref", "-d", "refs/heads/main"], None),
         ] {
             run(args, &origin).unwrap();
-            assert!(push_branch("main", &local).is_err());
+            assert!(push_branch("main", Some(&second), &local).is_err());
             assert_eq!(branch_tip("main", &origin).unwrap().as_ref(), left);
         }
 
         run(&["update-ref", "refs/heads/main", &second], &origin).unwrap();
-        push_branch("main", &local).unwrap();
-        assert_eq!(branch_tip("main", &origin).unwrap(), Some(mine));
+        push_branch("main", Some(&second), &local).unwrap();
+        assert_eq!(branch_tip("main", &origin).unwrap().as_ref(), Some(&mine));
 
         // It never drops commits either, though these are all known here.
         run(&["reset", "--hard", &first], &local).unwrap();
-        assert!(push_branch("main", &local).is_err());
+        assert!(push_branch("main", Some(&mine), &local).is_err());
     }
 
     #[test]
