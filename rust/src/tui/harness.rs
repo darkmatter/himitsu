@@ -712,7 +712,11 @@ mod tests {
         let mut h = TuiHarness::new(&fx.ctx);
         assert!(h.contains("1 behind + 1 not pushed"), "{}", h.rendered());
         run_sync_command(&mut h);
-        assert!(h.contains("pushed 1 local commit(s)"), "{}", h.rendered());
+        assert!(
+            h.contains("re-applied 1 local commit(s)"),
+            "{}",
+            h.rendered()
+        );
 
         git(&["pull"], &other);
         let ctx = Context {
