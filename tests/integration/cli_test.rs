@@ -3844,6 +3844,19 @@ fn sync_does_not_follow_a_link_from_the_remote() {
 }
 
 #[test]
+fn sync_keeps_a_new_secret_that_git_is_set_to_ignore() {
+    let (_bare, mac, other) = two_machines();
+    other.run(&["set", "prod/OTHER", "x"]).success();
+    mac.run(&["set", "env/TOKEN", "new"]).success();
+    std::fs::write(mac.store().join(".git/info/exclude"), "env/\n").unwrap();
+
+    mac.run(&["sync"]).success();
+    mac.assert_reads("env/TOKEN", "new");
+    other.run(&["sync"]).success();
+    other.assert_reads("env/TOKEN", "new");
+}
+
+#[test]
 #[allow(deprecated)]
 fn an_old_envelope_for_someone_else_is_not_read_as_its_ciphertext() {
     use base64::{Engine, engine::general_purpose::STANDARD};

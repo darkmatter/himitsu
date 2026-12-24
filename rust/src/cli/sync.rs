@@ -270,7 +270,8 @@ fn reapply_local_changes(
         }
         merge_paths(ctx, scratch.path(), &changed, prefer)?;
 
-        git::run(&["add", "-A"], &next)?;
+        // Nothing else is in there, so an ignore rule must not leave anything out.
+        git::run(&["add", "--all", "--force"], &next)?;
         if git::run(&["diff", "--cached", "--quiet"], &next).is_err() {
             let range = format!("{base}..{head}");
             let subjects = git::run(&["log", "--reverse", "--format=- %s", &range], local)?;
