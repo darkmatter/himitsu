@@ -40,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `himitsu remote add` and `himitsu init --name` no longer discard the unpushed commits of a store that is already checked out.
 - A secret records the recipients it was encrypted for. In a store with `recipients_path` set it recorded the keys in the default folder, so `himitsu rekey` could skip a secret that a removed recipient can still read. Run `himitsu rekey --force` once in such a store.
 - Recipients in a `recipients_path` outside `.himitsu/` are committed and pushed. They used to stay in the working tree, and nothing said so.
+- An edit in the TUI is not saved over a change that something else made to the secret in the meantime.
 - Reading a secret in an old protobuf envelope that your key cannot decrypt fails. It used to return the ciphertext as the value.
 - A store's own `recipients_path` also applies to qualified references such as `github:org/repo#prod/KEY`. If the store's config cannot be read, writing a secret fails; it used to encrypt it for the default folder.
 - `himitsu join` now reads `key.pub`, so joining a store no longer requires the private key to be on disk.

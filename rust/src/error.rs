@@ -83,11 +83,15 @@ pub enum HimitsuError {
     /// Secrets that cannot be encrypted again without guessing who they are for.
     #[error(
         "last changed by an earlier version of himitsu, which did not record who they \
-         are for: {}. Nothing was merged or pushed; run `himitsu rekey --force [secret]`, \
-         with `--project` for the secrets of a project, and sync again",
+         are for: {}. Nothing was changed; run `himitsu rekey --force [secret]`, \
+         with `--project` for the secrets of a project, and try again",
         .0.join(", ")
     )]
     UnclearRecipients(Vec<String>),
+
+    /// A secret that is not what it was when the user opened it to edit it.
+    #[error("{0} was changed in the meantime; open it again and repeat the edit")]
+    ChangedMeanwhile(String),
 
     // ── Output generation & external tooling ────────────────────────────
     #[error("generate error: {0}")]

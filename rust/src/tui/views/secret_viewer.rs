@@ -100,6 +100,11 @@ pub struct SecretViewerView {
     ///
     /// Cloned from the app router so the view owns its data.
     ctx: Context,
+    /// Whether this store has a folder of the same name as the one that lists the
+    /// recipients of the project in use, although that project is on another store.
+    has_project_folder: bool,
+    /// The ciphertext that the document in the user's editor was made from.
+    editing: Option<Vec<u8>>,
 }
 
 impl SecretViewerView {
@@ -111,9 +116,11 @@ impl SecretViewerView {
         // The viewer inherits the outer context but must operate against the
         // store the result came from, not whatever `ctx.store` happens to be.
         let mut ctx_owned = ctx.clone();
+        let mut has_project_folder = false;
         if store_path != ctx.store {
             ctx_owned.store = store_path.clone();
-            ctx_owned.recipients_path = None;
+            let folder = ctx_owned.recipients_path.take();
+            has_project_folder = folder.is_some_and(|dir| store_path.join(dir).exists());
         }
 
         // Best-effort eager decrypt so the metadata pane can show structured
@@ -144,6 +151,8 @@ impl SecretViewerView {
             status: None,
             mode: Mode::Normal,
             ctx: ctx_owned,
+            has_project_folder,
+            editing: None,
         }
     }
 
@@ -207,8 +216,16 @@ impl SecretViewerView {
     /// success, or [`SecretViewerAction::None`] with a status message set on
     /// decrypt failure (so the user sees *why* the edit did not happen).
     fn begin_edit(&mut self) -> SecretViewerAction {
-        match self.read_decoded() {
-            Ok(decoded) => SecretViewerAction::EditValue(render_edit_doc(&self.path, &decoded)),
+        let opened = self.project_path().and_then(|_| {
+            let payload = store::read_secret_payload(&self.store_path, &self.path)?;
+            let ciphertext = payload.ciphertext.clone();
+            Ok((ciphertext, self.decode(payload)?))
+        });
+        match opened {
+            Ok((ciphertext, decoded)) => {
+                self.editing = Some(ciphertext);
+                SecretViewerAction::EditValue(render_edit_doc(&self.path, &decoded))
+            }
             Err(e) => {
                 self.status = Some((format!("edit failed: {e}"), StatusKind::Error));
                 SecretViewerAction::None
@@ -284,6 +301,12 @@ impl SecretViewerView {
     /// `self.path` is updated to the new value so subsequent reveal/copy/
     /// rekey actions target the right file.
     fn persist_edited(&mut self, doc: &str) -> crate::error::Result<String> {
+        // The document is for whoever the secret was for when it was opened.
+        let current = store::read_secret_payload(&self.store_path, &self.path)?;
+        if (self.editing.take()).is_some_and(|opened| opened != current.ciphertext) {
+            return Err(HimitsuError::ChangedMeanwhile(self.path.clone()));
+        }
+
         let parsed = parse_edit_doc(doc)
             .map_err(|e| HimitsuError::InvalidReference(format!("edit: {e}")))?;
 
@@ -301,10 +324,8 @@ impl SecretViewerView {
             }
         };
 
-        let meta = store::read_secret_meta(&self.store_path, &self.path)?;
-        let in_use = self.ctx.recipients_path.as_deref();
-        let project_path = meta.written_for().unwrap_or(in_use);
-        let recipients = age::collect_recipients(&self.store_path, project_path)?;
+        let project_path = self.project_path()?;
+        let recipients = age::collect_recipients(&self.store_path, project_path.as_deref())?;
         // Validate every tag against the shared grammar before any I/O so a
         // typo doesn't produce an unreadable envelope. The edit doc renders
         // tags as a comma-separated `tags:` row, so removing the row clears
@@ -345,7 +366,7 @@ impl SecretViewerView {
                 &self.path,
                 &ciphertext,
                 &recipients,
-                project_path,
+                project_path.as_deref(),
             )
         })?;
         if let Ok(meta) = store::read_secret_meta(&self.store_path, &self.path) {
@@ -436,7 +457,10 @@ impl SecretViewerView {
             store: self.store_path.clone(),
             ..self.ctx.clone()
         };
-        match crate::cli::store_ops::rekey(&store_ctx, Some(&self.path)) {
+        let rekeyed = self
+            .project_path()
+            .and_then(|_| crate::cli::store_ops::rekey(&store_ctx, Some(&self.path)));
+        match rekeyed {
             Ok(n) => {
                 // Refresh metadata so `lastmodified` reflects the rewrite.
                 if let Ok(meta) = store::read_secret_meta(&self.store_path, &self.path) {
@@ -460,8 +484,24 @@ impl SecretViewerView {
         Ok(String::from_utf8_lossy(&decoded.data).into_owned())
     }
 
+    /// Whom this secret is for: the `project_path` that `collect_recipients` takes.
+    fn project_path(&self) -> crate::error::Result<Option<String>> {
+        let meta = store::read_secret_meta(&self.store_path, &self.path)?;
+        match meta.written_for() {
+            Some(project_path) => Ok(project_path.map(str::to_string)),
+            None if self.has_project_folder => {
+                let name = format!("{} in {}", self.path, self.store_label);
+                Err(HimitsuError::UnclearRecipients(vec![name]))
+            }
+            None => Ok(self.ctx.recipients_path.clone()),
+        }
+    }
+
     fn read_decoded(&self) -> crate::error::Result<secret_value::Decoded> {
-        let payload = store::read_secret_payload(&self.store_path, &self.path)?;
+        self.decode(store::read_secret_payload(&self.store_path, &self.path)?)
+    }
+
+    fn decode(&self, payload: store::SecretPayload) -> crate::error::Result<secret_value::Decoded> {
         let identities = self.ctx.load_identities()?;
         let plain = match age::decrypt_with_identities(&payload.ciphertext, &identities) {
             Ok(plain) => plain,
@@ -1368,12 +1408,48 @@ s3cret";
         let file = ctx.store.join(".himitsu/secrets/prod/API_KEY.yaml");
         let ciphertext = store::read_secret(&ctx.store, &path).unwrap();
         std::fs::write(file.with_extension("age"), ciphertext).unwrap();
-        std::fs::remove_file(file).unwrap();
+        std::fs::remove_file(&file).unwrap();
 
-        let store = ctx.store.clone();
-        let mut view = SecretViewerView::new(&in_project, "test/repo".into(), store, path);
+        let open = || {
+            let store = ctx.store.clone();
+            SecretViewerView::new(&in_project, "test/repo".into(), store, path.clone())
+        };
+        let mut view = open();
+        assert!(matches!(
+            view.begin_edit(),
+            SecretViewerAction::EditValue(_)
+        ));
         view.finish_edit(Ok(Some(EDITED.to_string())));
         assert_eq!(view.read_decoded().unwrap().description, "edited");
+
+        // The secret could be for the folder of that name in its own store.
+        std::fs::create_dir(ctx.store.join("team")).unwrap();
+        let ciphertext = store::read_secret(&ctx.store, &path).unwrap();
+        std::fs::write(file.with_extension("age"), ciphertext).unwrap();
+        std::fs::remove_file(file).unwrap();
+        let mut view = open();
+        assert!(matches!(view.begin_edit(), SecretViewerAction::None));
+        assert!(view.status.unwrap().0.contains("rekey --force"));
+    }
+
+    #[test]
+    fn finish_edit_does_not_replace_a_change_made_meanwhile() {
+        let (_dir, ctx, path) = seeded_store_with_secret();
+        let mut view =
+            SecretViewerView::new(&ctx, "test/repo".into(), ctx.store.clone(), path.clone());
+        assert!(matches!(
+            view.begin_edit(),
+            SecretViewerAction::EditValue(_)
+        ));
+        let newer = SecretValue {
+            data: b"newer".to_vec(),
+            ..Default::default()
+        };
+        crate::cli::store_ops::set_secret(&ctx, &path, &newer).unwrap();
+
+        view.finish_edit(Ok(Some(EDITED.to_string())));
+        assert_eq!(view.read_decoded().unwrap().data, b"newer");
+        assert!(view.status.unwrap().0.contains("changed"));
     }
 
     #[test]
