@@ -69,7 +69,8 @@ pub fn run(args: ExecArgs, ctx: &Context) -> Result<()> {
         })?;
     }
 
-    let refs = if args.refs.is_empty() {
+    let by_tag_alone = args.refs.is_empty();
+    let refs = if by_tag_alone {
         let tag_tokens: Vec<String> = args.tags.iter().map(|t| format!("tag:{t}")).collect();
         vec![tag_tokens.join("+")]
     } else {
@@ -109,7 +110,13 @@ pub fn run(args: ExecArgs, ctx: &Context) -> Result<()> {
     let mut env_map: BTreeMap<String, String> = BTreeMap::new();
     let mut first_source: BTreeMap<String, String> = BTreeMap::new();
     for ref_str in &refs {
-        let resolved = match outputs.env_map(ref_str, &args.tags)? {
+        // An output may be named like a tag selector, so `--tag` skips the labels.
+        let output = if by_tag_alone {
+            None
+        } else {
+            outputs.env_map(ref_str, &args.tags)?
+        };
+        let resolved = match output {
             Some(map) => map,
             None => resolve_selector_env(ctx, ref_str, &args.tags)?,
         };

@@ -4557,6 +4557,7 @@ fn exec_tag_flag_backward_compat_and_filters() {
 fn exec_tag_flag_without_a_ref_selects_by_tag() {
     let (home, store) = setup();
     let cfg = home.path().join("config.yaml");
+    let store_dir = store.path();
     let store = store_flag(&store);
     let secrets: [(&str, &str, &[&str]); 3] = [
         ("prod/api-key", "sk_prod_123", &["prod", "pci"]),
@@ -4575,6 +4576,7 @@ fn exec_tag_flag_without_a_ref_selects_by_tag() {
     let exec = |flags: &[&str]| {
         himitsu()
             .env("HIMITSU_CONFIG", &cfg)
+            .current_dir(store_dir)
             .args(["--store", &store, "exec"])
             .args(flags)
             .args(["--", "env"])
@@ -4599,6 +4601,16 @@ fn exec_tag_flag_without_a_ref_selects_by_tag() {
 
     // With neither a ref nor a tag there is nothing to inject.
     exec(&[]).code(2).stderr(predicate::str::contains("<REF>"));
+
+    // `--tag` always means the tag, even if an output has a name that looks like one.
+    std::fs::write(
+        store_dir.join("himitsu.yaml"),
+        "codegen:\n  tag:prod:\n    selectors:\n      - prod/db-pass\n",
+    )
+    .unwrap();
+    exec(&["--tag", "prod"])
+        .success()
+        .stdout(predicate::str::contains("API_KEY=sk_prod_123"));
 }
 
 #[test]
