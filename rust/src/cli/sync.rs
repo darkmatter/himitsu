@@ -283,8 +283,10 @@ fn reapply_local_changes(
     let next = scratch.path().join("next");
     let applied = (|| {
         for (dir, rev) in [(&before, base), (&next, upstream)] {
-            let dir = dir.to_string_lossy();
-            git::run(&["worktree", "add", "--detach", &dir, rev], local)?;
+            // A hook could leave files in there, which would be published.
+            let no_hooks = ["-c", "core.hooksPath=/dev/null"];
+            let add = ["worktree", "add", "--detach", &dir.to_string_lossy(), rev];
+            git::run(&[&no_hooks[..], &add].concat(), local)?;
         }
         merge_paths(ctx, scratch.path(), &changed, prefer)?;
 

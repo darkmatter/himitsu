@@ -3207,6 +3207,15 @@ impl Machine {
         self.run(&[&["git"], args].concat()).success();
     }
 
+    #[cfg(unix)]
+    fn add_hook(&self, name: &str, command: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let hook = self.store().join(".git/hooks").join(name);
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, format!("#!/bin/sh\n{command}\n")).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     /// The encrypted value of `path` as this checkout has it.
     fn ciphertext(&self, path: &str) -> String {
         let file = self.store().join(format!(".himitsu/secrets/{path}.yaml"));
@@ -4281,13 +4290,22 @@ fn a_submodule_that_could_not_be_updated_is_not_taken_back() {
 
 #[cfg(unix)]
 #[test]
+fn sync_does_not_publish_what_a_hook_leaves_behind() {
+    let (bare, mac, other) = two_machines();
+    mac.add_hook("post-checkout", "echo x > build-output");
+    other.run(&["set", "prod/OTHER", "x"]).success();
+    mac.run(&["set", "prod/API_KEY", "new"]).success();
+    mac.run(&["sync"]).success();
+    let files = git_in(bare.path(), &["ls-tree", "-r", "--name-only", "main"]);
+    let files = String::from_utf8(files.stdout).unwrap();
+    assert!(files.contains("OTHER") && !files.contains("build-output"));
+}
+
+#[cfg(unix)]
+#[test]
 fn a_change_git_refuses_to_commit_is_reported() {
-    use std::os::unix::fs::PermissionsExt;
     let (_bare, mac, _other) = two_machines();
-    let hook = mac.store().join(".git/hooks/pre-commit");
-    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    mac.add_hook("pre-commit", "exit 1");
 
     mac.run(&["set", "prod/API_KEY", "new"])
         .success()
