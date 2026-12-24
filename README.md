@@ -513,6 +513,10 @@ one of:
 3. **Concrete secret path** (e.g. `prod/API_KEY`).
 4. **Tag selector** (e.g. `tag:pci+tag:prod`).
 
+You can leave the ref out and select with `--tag` alone: `--tag pci --tag prod`
+is the same as `tag:pci+tag:prod`. Next to a ref, `--tag` narrows what the ref
+matched.
+
 Cross-store / provider-qualified refs (e.g. `github:org/repo/prod/API_KEY`)
 are not yet supported by `exec` and return a clear error -- run from the owning
 store with `-r <org/repo> exec <local-ref>`. Output (`codegen:`) entries that
@@ -521,6 +525,7 @@ reference a cross-store secret are likewise not yet supported by `exec`.
 ```bash
 himitsu exec pci-prod -- node app.js
 himitsu exec tag:pci+tag:prod -- node app.js
+himitsu exec --tag pci -- node app.js                 # tags alone, no ref
 himitsu exec prod/*+tag:pci -- ./run-checks.sh
 himitsu exec prod/API_KEY -i -- env | grep API_KEY    # `-i` = clean env
 himitsu exec pci-prod common/DB_URL -- node app.js    # union of two refs
