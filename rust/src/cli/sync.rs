@@ -169,8 +169,9 @@ fn pull_and_push(ctx: &Context, prefer: Option<Side>) -> Result<String> {
     let head = git::branch_tip(&branch, cwd)?;
 
     if git::run(&["rev-parse", "--verify", &upstream], cwd).is_err() {
-        // An empty remote is seeded. On one that has other branches, ours would
-        // be a branch nobody pulls.
+        // An empty remote is seeded, also one that was emptied: a store can be
+        // restored like that. On one that has other branches, ours would be a
+        // branch nobody pulls.
         if !git::run(&["ls-remote", "--heads", "origin"], cwd)?.is_empty() {
             return Err(HimitsuError::Git(format!(
                 "origin has no branch named {branch}"
@@ -191,6 +192,17 @@ fn pull_and_push(ctx: &Context, prefer: Option<Side>) -> Result<String> {
         ),
         None => (0, 0),
     };
+    // The last commit in the log of what origin was at that this store has too.
+    let last = ["merge-base", "--fork-point", &upstream, "HEAD"];
+    if let Ok(last) = git::run(&last, cwd) {
+        let gone = git::count_commits(&format!("{upstream}..{}", last.trim()), cwd)?;
+        if gone > 0 {
+            return Err(HimitsuError::Git(format!(
+                "origin no longer has {gone} commit(s) that are still here; \
+                 drop them or push them with git first"
+            )));
+        }
+    }
     let Some(head) = head.filter(|_| ahead > 0 && behind > 0) else {
         let args = [
             "pull",

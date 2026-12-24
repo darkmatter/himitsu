@@ -3801,6 +3801,27 @@ fn sync_takes_commits_only_from_origin() {
     assert!(!String::from_utf8(log.stdout).unwrap().contains("FORK"));
 }
 
+#[test]
+fn sync_does_not_bring_back_commits_that_origin_dropped() {
+    let (bare, mac, other) = two_machines();
+    mac.run(&["set", "prod/GONE", "x"]).success();
+    other.run(&["sync"]).success();
+    git_in(bare.path(), &["update-ref", "refs/heads/main", "main~1"]);
+    other
+        .run(&["sync"])
+        .failure()
+        .stderr(predicate::str::contains("no longer has 1 commit"));
+
+    // Also when origin has moved on without them.
+    mac.git(&["fetch"]);
+    mac.git(&["reset", "--hard", "origin/main"]);
+    mac.run(&["set", "prod/API_KEY", "new"]).success();
+    other.run(&["sync"]).failure();
+    other.git(&["reset", "--hard", "origin/main"]);
+    other.run(&["sync"]).success();
+    other.assert_reads("prod/API_KEY", "new");
+}
+
 /// A change that himitsu does not make itself, to a file in the store.
 #[cfg(unix)]
 fn assert_sync_refuses(change: impl Fn(&Path)) {
