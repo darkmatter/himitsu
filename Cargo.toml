@@ -63,7 +63,7 @@
         "clock",
         "std",
     ] }
-    cliclack = "0.3"
+    cliclack = "0.5"
     figment = { version = "0.10", features = ["env"] }
     serde_yaml = "0.9"
     thiserror = "2"
