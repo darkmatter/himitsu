@@ -70,7 +70,7 @@
     tracing = "0.1"
     tracing-subscriber = { version = "0.3", features = ["env-filter"] }
     ratatui = "0.30"
-    crossterm = "0.28"
+    crossterm = "0.29"
     arboard = "3"
     nucleo-matcher = "0.3"
     owo-colors = "4"
