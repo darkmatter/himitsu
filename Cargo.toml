@@ -74,7 +74,7 @@
     arboard = "3"
     nucleo-matcher = "0.3"
     owo-colors = "4"
-    termimad = "0.30"
+    termimad = "0.35"
     rusqlite = { version = "0.44", features = ["bundled"] }
     sha2 = "0.11"
     tempfile = "3"
