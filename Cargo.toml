@@ -64,7 +64,7 @@
         "std",
     ] }
     cliclack = "0.5"
-    figment = { version = "0.10", features = ["env"] }
+    figment = { version = "0.11", features = ["env"] }
     serde_yaml = "0.9"
     thiserror = "2"
     tracing = "0.1"
