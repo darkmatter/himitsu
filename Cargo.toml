@@ -51,7 +51,7 @@
     clap = { version = "4", features = ["derive"] }
     clap_complete = "4"
     dirs = "5"
-    pbjson-types = "0.7"
+    pbjson-types = "0.9"
     prost = "0.13"
     prost-types = "0.13"
 
