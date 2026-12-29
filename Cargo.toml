@@ -50,7 +50,7 @@
     age = { version = "0.11", features = ["armor"] }
     clap = { version = "4", features = ["derive"] }
     clap_complete = "4"
-    dirs = "5"
+    dirs = "7"
     pbjson-types = "0.7"
     prost = "0.13"
     prost-types = "0.13"
