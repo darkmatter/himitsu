@@ -89,7 +89,7 @@ fn print_recipient_public_key(ctx: &Context, name: &str) -> Result<()> {
     };
 
     let pub_path =
-        crate::remote::store::recipients_dir_with_override(&store, ctx.recipients_path.as_deref())
+        crate::remote::store::recipients_dir_with_override(&store, ctx.recipients_path.as_deref())?
             .join(format!("{name}.pub"));
 
     if !pub_path.exists() {

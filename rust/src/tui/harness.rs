@@ -308,7 +308,7 @@ mod tests {
         };
         let wire = secret_value::encode(&sv);
         let ct = hage::encrypt(&wire, recipients).unwrap();
-        store::write_secret(store_path, path, &ct).unwrap();
+        store::write_secret(store_path, path, &ct, recipients, None).unwrap();
     }
 
     // ── Flow 1: search → filter → Enter → viewer ──────────────────────
@@ -651,6 +651,120 @@ mod tests {
             "beta secret missing after store switch:\n{}",
             h.rendered()
         );
+    }
+
+    fn git(args: &[&str], cwd: &std::path::Path) {
+        crate::git::run(args, cwd).unwrap();
+    }
+
+    /// Put the alpha store on a remote and check it out a second time, the way
+    /// another machine would.
+    fn share_alpha(fx: &Fixture) -> std::path::PathBuf {
+        let alpha = fx.alpha_path.as_path();
+        let remote = fx._tmp.path().join("remote.git");
+        let remote = remote.to_str().unwrap();
+        let other = fx._tmp.path().join("other");
+        let configure = |cwd: &std::path::Path| {
+            // With `pull.rebase`, a plain `git pull` would stop on a conflict
+            // and leave the store in the middle of a rebase.
+            let settings = [
+                ("user.email", "t@t"),
+                ("user.name", "t"),
+                ("pull.rebase", "true"),
+            ];
+            for (key, value) in settings {
+                git(&["config", key, value], cwd);
+            }
+        };
+        git(&["init", "--bare", "-b", "main", remote], alpha);
+        git(&["init", "-b", "main"], alpha);
+        configure(alpha);
+        git(&["add", "."], alpha);
+        git(&["commit", "-m", "seed"], alpha);
+        git(&["remote", "add", "origin", remote], alpha);
+        git(&["push", "-u", "origin", "main"], alpha);
+        git(&["clone", remote, other.to_str().unwrap()], alpha);
+        configure(&other);
+        other
+    }
+
+    fn run_sync_command(h: &mut TuiHarness) {
+        h.press_ctrl('p');
+        h.type_str("sync");
+        h.press(KeyCode::Enter);
+    }
+
+    #[test]
+    fn sync_command_keeps_an_edit_made_before_pulling_a_rekey() {
+        let fx = Fixture::new();
+        let alpha = fx.alpha_path.as_path();
+        let other = share_alpha(&fx);
+
+        // Another machine re-encrypts the secret while this one changes it.
+        let recipients = hage::collect_recipients(alpha, None).unwrap();
+        write_encrypted_secret(&other, "prod/API_KEY", b"alpha-api", &[], &recipients);
+        git(&["commit", "-am", "rekey"], &other);
+        git(&["push"], &other);
+        write_encrypted_secret(alpha, "prod/API_KEY", b"edited", &[], &recipients);
+        git(&["commit", "-am", "edit"], alpha);
+        git(&["fetch"], alpha);
+
+        let mut h = TuiHarness::new(&fx.ctx);
+        assert!(h.contains("1 behind + 1 not pushed"), "{}", h.rendered());
+        run_sync_command(&mut h);
+        assert!(
+            h.contains("re-applied 1 local commit(s)"),
+            "{}",
+            h.rendered()
+        );
+
+        git(&["pull"], &other);
+        let ctx = Context {
+            store: other,
+            ..fx.ctx.clone()
+        };
+        let value = crate::cli::resolver::SecretResolver::resolve(&ctx, "prod/API_KEY").unwrap();
+        assert_eq!(value.data, b"edited");
+    }
+
+    #[test]
+    fn sync_command_keeps_a_project_secret_to_the_project() {
+        let mut fx = Fixture::new();
+        let project = fx._tmp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(
+            project.join("himitsu.yaml"),
+            "default_store: acme/alpha\nrecipients_path: team\n",
+        )
+        .unwrap();
+        fx.ctx.project_root = Some(project);
+        std::fs::create_dir(fx.alpha_path.join("team")).unwrap();
+        let me = fx.alpha_path.join(".himitsu/recipients/me.pub");
+        std::fs::copy(me, fx.alpha_path.join("team/me.pub")).unwrap();
+        let in_project = Context {
+            recipients_path: Some("team".into()),
+            ..fx.ctx.clone()
+        };
+        let value = SecretValue::default();
+        crate::cli::store_ops::set_secret(&in_project, "prod/TEAM", &value).unwrap();
+
+        // Another machine lets someone into the store.
+        let other = share_alpha(&fx);
+        let newcomer = Identity::generate().to_public().to_string();
+        std::fs::write(other.join(".himitsu/recipients/new.pub"), &newcomer).unwrap();
+        git(&["add", "."], &other);
+        git(&["commit", "-m", "recipient add new"], &other);
+        git(&["push"], &other);
+
+        let mut h = TuiHarness::new(&fx.ctx);
+        run_sync_command(&mut h);
+        assert!(h.contains("2 secret(s) rekeyed"), "{}", h.rendered());
+        let lets_in = |path: &str| {
+            let meta = store::read_secret_meta(&fx.alpha_path, path).unwrap();
+            meta.recipients.contains(&newcomer)
+        };
+        assert!(lets_in("prod/API_KEY"));
+        assert!(!lets_in("prod/TEAM"));
     }
 
     // ── Flow 4: configurable keybindings (hm-3cm) ──────────────────────

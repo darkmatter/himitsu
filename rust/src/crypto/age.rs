@@ -131,17 +131,11 @@ pub fn read_recipients_from_dir(dir: &Path) -> Result<Vec<Recipient>> {
     Ok(recipients)
 }
 
-/// Collect all recipients in a store, respecting an optional
-/// `recipients_path` override.
+/// Collect the recipients in a store, or those that `project_path` lists there.
 ///
-/// When `recipients_path` is `Some(p)`, the recipients directory is resolved
-/// as `store_path.join(p)` instead of the default `.himitsu/recipients/`.
 /// See [`crate::remote::store::recipients_dir_with_override`].
-pub fn collect_recipients(
-    store_path: &Path,
-    recipients_path: Option<&str>,
-) -> Result<Vec<Recipient>> {
-    let dir = crate::remote::store::recipients_dir_with_override(store_path, recipients_path);
+pub fn collect_recipients(store_path: &Path, project_path: Option<&str>) -> Result<Vec<Recipient>> {
+    let dir = crate::remote::store::recipients_dir_with_override(store_path, project_path)?;
     let mut all = vec![];
     collect_recipients_recursive(&dir, &mut all)?;
     // Deduplicate by string representation.
@@ -167,10 +161,10 @@ pub fn collect_all_recipients(store_path: &Path) -> Result<Vec<Recipient>> {
 /// The recipients directory is resolved the same way as [`collect_recipients`].
 pub fn collect_recipients_matching(
     store_path: &Path,
-    recipients_path: Option<&str>,
+    project_path: Option<&str>,
     patterns: &[&str],
 ) -> Result<Vec<Recipient>> {
-    let dir = crate::remote::store::recipients_dir_with_override(store_path, recipients_path);
+    let dir = crate::remote::store::recipients_dir_with_override(store_path, project_path)?;
     if !dir.exists() {
         return Ok(vec![]);
     }

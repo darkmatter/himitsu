@@ -60,11 +60,9 @@ pub struct Context {
     pub state_dir: PathBuf,
     /// Resolved store checkout path (may be empty if no store needed).
     pub store: PathBuf,
-    /// Optional override for the recipients directory within `store`.
-    ///
-    /// Loaded from the store-internal `.himitsu/config.yaml` first, then
-    /// from the project-level `himitsu.yaml` `store.recipients_path` field.
-    /// When `None`, the default `.himitsu/recipients/` layout is used.
+    /// The recipients directory within `store` that the project in use sets,
+    /// if there is one and it sets one. It wins over the store's own:
+    /// see [`crate::remote::store::recipients_dir_with_override`].
     pub recipients_path: Option<String>,
     /// Where the age private key lives. Resolved from `Config.key_provider`
     /// at dispatcher boot so callers don't each re-read the config.
@@ -167,56 +165,113 @@ impl Context {
         crate::config::find_git_root(&self.store)
     }
 
-    /// Stage `.himitsu/` and commit if there are staged changes.
+    /// Stage `.himitsu/` and the recipients directory in use, and commit if there
+    /// are staged changes.
     ///
-    /// Returns `true` when a parent commit was created. Best-effort: missing
-    /// git repo or clean tree yields `false` without erroring.
+    /// Returns whether a parent commit was created: a missing git repo or a
+    /// clean tree has nothing to commit. An error means that something exists
+    /// only in the working tree, though the rest was still committed. Callers
+    /// must show it, like one from [`Self::push`].
     ///
     /// Submodules are committed first so the parent's pointer-bump references
     /// a real commit on the submodule side. Without this, a write to a path
     /// inside a submodule would strand the file — submodule dirty, parent
     /// clean, nothing to push.
-    pub fn commit(&self, message: &str) -> bool {
+    pub fn commit(&self, message: &str) -> Result<bool> {
         let Some(git_root) = self.git_root() else {
-            return false;
+            return Ok(false);
         };
 
+        let mut left_behind = None;
+        let outdated = crate::git::outdated_submodules(&git_root);
         for sm in crate::git::list_submodules(&git_root) {
-            let status = self
-                .git
-                .run(&["status", "--porcelain"], &sm)
-                .unwrap_or_default();
-            if status.trim().is_empty() {
-                continue;
-            }
-            if let Err(e) = self.git.ensure_on_branch(&sm) {
-                eprintln!(
-                    "warning: submodule at {} can't commit: {e}\n  \
-                     working tree left dirty — resolve manually.",
-                    sm.display()
-                );
-                continue;
-            }
-            let _ = self.git.run(&["add", "-A"], &sm);
-            if self.git.run(&["diff", "--cached", "--quiet"], &sm).is_err() {
-                let _ = self.git.run(&["commit", "-m", message], &sm);
-                debug!("committed in submodule {}: {message}", sm.display());
-            }
+            let is_outdated = outdated.iter().any(|path| git_root.join(path) == sm);
+            let status = self.git.run(&["status", "--porcelain"], &sm);
+            let committed = if status.as_ref().is_ok_and(|s| s.trim().is_empty()) {
+                Ok(false)
+            } else {
+                status
+                    .and_then(|_| self.git.ensure_on_branch(&sm))
+                    .and_then(|()| self.commit_all(&sm, &[".".into()], message))
+            };
+            let why = match committed {
+                Err(e) => e.to_string(),
+                // `commit_all` keeps the store on the version that it has.
+                Ok(_) if is_outdated && self.git.has_unpushed_commits(&sm) => {
+                    "it has changes, but lacks the version that the store is on. \
+                     Pull that with git, then run `himitsu sync`"
+                        .to_string()
+                }
+                Ok(_) => continue,
+            };
+            left_behind.get_or_insert(format!("submodule at {}: {why}", sm.display()));
         }
+        let committed = self
+            .commit_all(&git_root, &self.managed_paths(&git_root), message)
+            .map_err(|e| HimitsuError::NotCommitted(e.to_string()))?;
+        match left_behind {
+            Some(why) => Err(HimitsuError::NotCommitted(why)),
+            None => Ok(committed),
+        }
+    }
 
-        let _ = self.git.run(&["add", ".himitsu"], &git_root);
-
-        if self
-            .git
-            .run(&["diff", "--cached", "--quiet"], &git_root)
-            .is_err()
+    /// What himitsu manages in the store: its own folder, and the recipients
+    /// directory in use, which can be next to it.
+    fn managed_paths(&self, git_root: &std::path::Path) -> Vec<String> {
+        let mut paths = vec![".himitsu".to_string()];
+        let project_path = self.recipients_path.as_deref();
+        let dir = crate::remote::store::recipients_dir_with_override(&self.store, project_path);
+        let is_name = |part| matches!(part, std::path::Component::Normal(_));
+        if let Ok(dir) = &dir
+            && let Ok(dir) = dir.strip_prefix(git_root)
+            && !dir.as_os_str().is_empty()
+            && dir.components().all(is_name)
+            && !dir.starts_with(".himitsu")
         {
-            let _ = self.git.run(&["commit", "-m", message], &git_root);
-            debug!("committed: {message}");
-            true
-        } else {
-            false
+            paths.push(dir.to_string_lossy().into_owned());
         }
+        paths
+    }
+
+    /// Commit whatever has changed under `paths`, along with what is staged.
+    fn commit_all(&self, repo: &std::path::Path, paths: &[String], message: &str) -> Result<bool> {
+        // A submodule that a pull could not update is not a change. Staging it
+        // would take back what was pulled.
+        let outdated = crate::git::outdated_submodules(repo);
+        for submodule in &outdated {
+            let path = format!(":(literal){submodule}");
+            self.git
+                .run(&["reset", "--quiet", "HEAD", "--", &path], repo)?;
+        }
+        let excluded: Vec<String> = outdated
+            .iter()
+            .map(|submodule| format!(":(exclude,literal){submodule}"))
+            .collect();
+        for path in paths {
+            let paths: Vec<&str> = std::iter::once(path)
+                .chain(&excluded)
+                .map(String::as_str)
+                .collect();
+            // `git add` fails on a path that has no files yet.
+            let status = [&["status", "--porcelain", "--"], &paths[..]].concat();
+            if !self.git.run(&status, repo)?.trim().is_empty() {
+                let add = [&["add", "--all", "--"], &paths[..]].concat();
+                self.git.run(&add, repo)?;
+            }
+        }
+        if self.git.run(&["diff", "--cached", "--quiet"], repo).is_ok() {
+            return Ok(false);
+        }
+        if let Err(e) = self.git.run(&["commit", "-m", message], repo) {
+            // Nothing is left when another himitsu has just committed it.
+            let is_left = self
+                .git
+                .run(&["diff", "--cached", "--quiet"], repo)
+                .is_err();
+            return if is_left { Err(e) } else { Ok(false) };
+        }
+        debug!("committed in {}: {message}", repo.display());
+        Ok(true)
     }
 
     /// Fetch from `origin` and fast-forward `pull` the store's working tree.
@@ -253,24 +308,39 @@ impl Context {
         }
     }
 
-    /// Push the store's git repo to its remote. Best-effort: failures are
-    /// logged at debug and discarded (offline, auth issues, etc.).
+    /// Push the store's commits to its remote.
     ///
-    /// Special case: when the store has *no* remote configured at all, emit a
-    /// one-shot stderr warning instead of a silent debug log. Otherwise
-    /// every mutation appears to succeed while commits accumulate locally
-    /// forever — the exact failure mode this dispatcher is meant to prevent.
-    pub fn push(&self) {
+    /// An error means they exist only locally: no remote is configured, it is
+    /// out of reach, or it has commits this store lacks. Callers must show it.
+    /// A mutation that looks delivered but is not is how edits get lost.
+    pub fn push(&self) -> Result<()> {
         let Some(git_root) = self.git_root() else {
-            return;
+            return Ok(());
         };
+        self.push_submodules(&git_root)?;
+        if !self.git.has_any_remote(&git_root) {
+            return Err(HimitsuError::NotPushed(format!(
+                "store at {} has no git remote.\n  \
+                 Add one with: himitsu git remote add origin <url>",
+                git_root.display()
+            )));
+        }
+        self.git.push(&git_root).map_err(|e| {
+            HimitsuError::NotPushed(format!("{e}\n  Run `himitsu sync` to deliver it."))
+        })?;
+        debug!("pushed to remote");
+        Ok(())
+    }
 
-        // Push submodules first. If any fail, hold back the parent push —
-        // otherwise the parent's pointer would reference a commit that
-        // doesn't exist on the submodule's remote, leaving a fresh clone
-        // with a dangling ref. Next invocation will retry.
+    /// Push the commits that the store's submodules hold.
+    ///
+    /// If any fail, the parent push must be held back — otherwise the parent's
+    /// pointer would reference a commit that doesn't exist on the submodule's
+    /// remote, leaving a fresh clone with a dangling ref. Next invocation will
+    /// retry.
+    pub(super) fn push_submodules(&self, git_root: &std::path::Path) -> Result<()> {
         let mut submodule_push_failed = false;
-        for sm in crate::git::list_submodules(&git_root) {
+        for sm in crate::git::list_submodules(git_root) {
             if !self.git.has_any_remote(&sm) {
                 eprintln!(
                     "warning: submodule at {} has no git remote — commit landed locally only.",
@@ -283,6 +353,14 @@ impl Context {
                 continue;
             }
             match self.git.push(&sm) {
+                Ok(_) if self.git.has_unpushed_commits(&sm) => {
+                    // Who clones the store gets the submodule from its origin.
+                    eprintln!(
+                        "warning: submodule at {} was pushed, but not to its origin.",
+                        sm.display()
+                    );
+                    submodule_push_failed = true;
+                }
                 Ok(_) => debug!("pushed submodule {}", sm.display()),
                 Err(e) => {
                     eprintln!(
@@ -295,28 +373,11 @@ impl Context {
             }
         }
         if submodule_push_failed {
-            return;
+            return Err(HimitsuError::NotPushed(
+                "a submodule has to be pushed first".into(),
+            ));
         }
-
-        if !self.git.has_any_remote(&git_root) {
-            eprintln!(
-                "warning: store at {} has no git remote — commit landed locally only.\n  \
-                 Add one with: himitsu git remote add origin <url>",
-                git_root.display()
-            );
-            return;
-        }
-        match self.git.push(&git_root) {
-            Ok(_) => debug!("pushed to remote"),
-            Err(e) => debug!("push skipped: {e}"),
-        }
-    }
-
-    /// Back-compat shim: commit and push in one step on the success path.
-    /// Prefer `commit` + `push` directly so failure paths can still commit.
-    pub fn commit_and_push(&self, message: &str) {
-        self.commit(message);
-        self.push();
+        Ok(())
     }
 }
 
@@ -396,6 +457,10 @@ impl ContextSelector {
             return Ok(Self::Remote(slug.clone()));
         }
         if let Some(path) = &cli.store {
+            if path.is_empty() {
+                // This would pass for not having the option.
+                return Err(HimitsuError::InvalidConfig("--store needs a path".into()));
+            }
             return Ok(Self::Store(PathBuf::from(path)));
         }
         if let Some(project) = &cli.project {
@@ -461,7 +526,7 @@ pub enum Command {
     /// Join a store by adding your own age key to its recipient list.
     Join(join::JoinArgs),
 
-    /// Sync stores: pull from git remote and optionally rekey recipient drift.
+    /// Sync stores: pull from the git remote, then push local commits.
     Sync(sync::SyncArgs),
 
     /// Search secrets across all known projects.
@@ -652,12 +717,11 @@ impl Cli {
             init::ensure_default_origin(&store, &state_dir.join("stores"));
         }
 
-        // One cell for the whole invocation: the recipients override may load
+        // One cell for the whole invocation: the recipients directory may load
         // the project config during construction (project mode); seeding the
         // cell there means `ctx.project_config()` never re-reads it.
         let project_config_cell = ProjectConfigCell::default();
-        let recipients_path =
-            load_recipients_path_override(&store, &selector, &project_config_cell);
+        let recipients_path = project_recipients_path(&selector, &project_config_cell);
         let key_provider = crate::config::Config::load(&crate::config::config_path())
             .map(|c| c.key_provider)
             .unwrap_or_default();
@@ -679,9 +743,12 @@ impl Cli {
         // Pre-dispatch: when `auto_pull` is on, fetch + fast-forward the
         // resolved store so reads see latest state and writes can't fast-fail
         // a push because of a remote-side commit. Only fires for store-
-        // touching commands; init/version/completions etc. skip.
+        // touching commands; init/version/completions etc. skip. So does sync:
+        // it pulls by itself, and only from origin. It would push what came from
+        // another upstream there.
         if !ctx.store.as_os_str().is_empty()
             && init::store_exists(&ctx.store)
+            && !matches!(&command, Command::Sync(_))
             && crate::config::auto_pull_enabled()
         {
             ctx.pull_if_remote();
@@ -750,8 +817,10 @@ impl Cli {
         // `store_ops` so the CLI dispatcher and the TUI's mutation cores
         // can't drift. One finalize per command keeps batch commands
         // (e.g. `import`) a single commit.
-        if let Some(msg) = mutation_msg {
-            store_ops::finalize(&ctx, &msg, no_push, &result);
+        if let Some(msg) = mutation_msg
+            && let Err(e) = store_ops::finalize(&ctx, &msg, no_push, &result)
+        {
+            eprintln!("warning: {e}");
         }
 
         result
@@ -772,9 +841,6 @@ impl Cli {
         // than erroring out. Bare-TUI launch uses Global context — explicit
         // project mode is reserved for the parent epic's context chooser.
         let store = crate::config::resolve_store(None).unwrap_or_default();
-        let project_config_cell = ProjectConfigCell::default();
-        let recipients_path =
-            load_recipients_path_override(&store, &ContextSelector::Global, &project_config_cell);
         let key_provider = crate::config::Config::load(&crate::config::config_path())
             .map(|c| c.key_provider)
             .unwrap_or_default();
@@ -783,11 +849,11 @@ impl Cli {
             data_dir,
             state_dir,
             store,
-            recipients_path,
+            recipients_path: None,
             key_provider,
             project_root: None,
             git: Arc::new(crate::git::CliGitAdapter),
-            project_config_cell,
+            project_config_cell: ProjectConfigCell::default(),
         };
         crate::tui::run(&ctx)
     }
@@ -899,42 +965,20 @@ fn prompt_to_create_store(store: &Path, data_dir: &Path, state_dir: &Path) -> Re
 
 // ── Context helpers ──────────────────────────────────────────────────────────
 
-/// Determine the recipients directory override for a resolved store.
-///
-/// Resolution order (first `Some` wins):
-/// 1. Store-internal `.himitsu/config.yaml` → `recipients_path`
-/// 2. Project config from the active selector (only consulted in
-///    [`ContextSelector::Project`]) → `recipients_path`
-/// 3. `None` → use default `.himitsu/recipients/` layout
-fn load_recipients_path_override(
-    store: &std::path::Path,
+/// The recipients directory that the project in use sets. Only
+/// [`ContextSelector::Project`] puts one in use.
+fn project_recipients_path(
     selector: &ContextSelector,
     project_config_cell: &ProjectConfigCell,
 ) -> Option<String> {
-    if store.as_os_str().is_empty() {
+    let ContextSelector::Project(root) = selector else {
         return None;
-    }
-
-    if let Ok(cfg) = crate::remote::store::load_store_config(store)
-        && cfg.recipients_path.is_some()
-    {
-        return cfg.recipients_path;
-    }
-
-    if let ContextSelector::Project(root) = selector
-        && let Ok(loaded) = crate::config::load_project_config_from(root)
-    {
-        // Seed the invocation's memo so `Context::project_config()`
-        // doesn't re-read (or re-warn about) the same file.
-        let _ = project_config_cell.set(loaded.clone());
-        if let Some((project_cfg, _)) = loaded
-            && project_cfg.recipients_path.is_some()
-        {
-            return project_cfg.recipients_path;
-        }
-    }
-
-    None
+    };
+    let loaded = crate::config::load_project_config_from(root).ok()?;
+    // Seed the invocation's memo so `Context::project_config()`
+    // doesn't re-read (or re-warn about) the same file.
+    let _ = project_config_cell.set(loaded.clone());
+    loaded?.0.recipients_path
 }
 
 #[cfg(test)]
@@ -1275,7 +1319,7 @@ mod tests {
         let parent_head_before = crate::git::run(&["rev-parse", "HEAD"], &local).unwrap();
         let sub_head_before = crate::git::run(&["rev-parse", "HEAD"], &sub_path).unwrap();
 
-        let committed = ctx_for(&local).commit("himitsu: set env/FOO");
+        let committed = ctx_for(&local).commit("himitsu: set env/FOO").unwrap();
         assert!(committed, "parent should commit the pointer bump");
 
         let sub_head_after = crate::git::run(&["rev-parse", "HEAD"], &sub_path).unwrap();
@@ -1302,8 +1346,8 @@ mod tests {
         std::fs::write(sub_path.join("env/FOO.age"), "ciphertext").unwrap();
 
         let ctx = ctx_for(&local);
-        ctx.commit("himitsu: set env/FOO");
-        ctx.push();
+        ctx.commit("himitsu: set env/FOO").unwrap();
+        ctx.push().unwrap();
 
         // Verify by cloning the sub remote fresh and checking the file lands.
         let verify = root.path().join("verify-sub");

@@ -29,20 +29,26 @@ use crate::proto::SecretValue;
 /// mutation that left partial writes must still leave a clean tree, with
 /// the `FAILED:` prefix recording what happened). Pushes and refreshes the
 /// completions cache only on success.
-pub fn finalize<T>(ctx: &Context, msg: &str, no_push: bool, result: &Result<T>) {
+///
+/// The returned error is not the mutation's own. It says that the change stopped
+/// short of the remote: it is not committed, or not pushed.
+pub fn finalize<T>(ctx: &Context, msg: &str, no_push: bool, result: &Result<T>) -> Result<()> {
     let final_msg = match result {
         Ok(_) => format!("himitsu: {msg}"),
         Err(e) => format!("himitsu: FAILED: {msg}: {e}"),
     };
     let committed = ctx.commit(&final_msg);
-    if result.is_ok() && committed && !no_push {
-        ctx.push();
-    }
+    let pushed = if result.is_ok() && !no_push && !matches!(committed, Ok(false)) {
+        ctx.push()
+    } else {
+        Ok(())
+    };
     // Keep the completions cache in sync after every successful mutation
     // so the next tab-press sees the updated path list immediately.
     if result.is_ok() && !ctx.store.as_os_str().is_empty() {
         let _ = crate::completions_cache::refresh_store(&ctx.state_dir, &ctx.store);
     }
+    committed.and(pushed)
 }
 
 /// Run `mutation` under the chain: the mutation body executes, then
@@ -54,7 +60,10 @@ pub fn run_mutation<T>(
     mutation: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
     let result = mutation();
-    finalize(ctx, msg, no_push, &result);
+    // Cores stay silent; the TUI's store-health pill shows what is left behind.
+    if let Err(e) = finalize(ctx, msg, no_push, &result) {
+        tracing::debug!("{e}");
+    }
     result
 }
 
@@ -99,7 +108,8 @@ pub fn rekey(ctx: &Context, path_prefix: Option<&str>) -> Result<usize> {
         None => "rekey".to_string(),
     };
     run_mutation(ctx, &msg, false, || {
-        super::rekey::rekey_store(ctx, path_prefix, false)
+        use super::rekey::{Scope, rekey_store};
+        Ok(rekey_store(ctx, path_prefix, Scope::Changed)?.count)
     })
 }
 

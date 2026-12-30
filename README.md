@@ -460,12 +460,26 @@ himitsu ls prod --tag pci --tag rotate-2026-q1
 
 ### `himitsu rekey [prefix]`
 
-Re-encrypt secrets for the current recipient set. Run after adding or removing recipients.
+Re-encrypt secrets whose recipients have changed. Run after adding or removing recipients.
 
 ```bash
 himitsu rekey         # everything
 himitsu rekey prod    # one subtree
 ```
+
+A secret stays with the recipients it was written for. These are the store's,
+unless it was set in a project whose config has a `recipients_path`: a folder in
+the store that lists who that project's secrets are for. Set such a secret with
+`--project`, or in the TUI opened in that project. Setting it again, rekeying it
+or syncing it elsewhere does not open it to the rest of the store.
+
+`--force` re-encrypts every matched secret for the recipients in use where you run
+it: the project's with `--project`, or else the store's. Use it to give a secret
+that exists already to a project, or back to the store. `himitsu --project set`
+refuses to do that on the side.
+
+Secrets that an earlier version of himitsu wrote do not record whom they are for.
+A plain `rekey` takes them to be for the recipients in use too.
 
 ### `himitsu search <query>`
 
@@ -597,14 +611,37 @@ and writes a config backup before changing project YAML.
 
 ### `himitsu sync [store] [--rekey]`
 
-Pull from the git remote. Rekeying is explicit because it rewrites ciphertext
-when a secret's stored recipients differ from the current recipient set.
+Pull from the git remote, then push the local commits it does not have yet.
+Rekeying is explicit because it rewrites ciphertext when a secret's stored
+recipients differ from the current recipient set.
 
 ```bash
-himitsu sync          # pull all stores; does not rewrite ciphertext
-himitsu sync org/repo # pull one store; does not rewrite ciphertext
-himitsu sync --rekey  # pull, then re-encrypt only secrets with recipient drift
+himitsu sync                # sync all stores; does not rekey
+himitsu sync org/repo       # sync one store; does not rekey
+himitsu sync --rekey        # also re-encrypt secrets with recipient drift
+himitsu sync --prefer local # settle a conflict by keeping your value (or `remote`)
+himitsu --project sync      # sync the project's store
 ```
+
+`--project`, `--remote` and `--store` limit sync to the store they select. The
+first two clone it if it is not here yet, as they do for every command. A store
+that you name as the argument has to be checked out already.
+
+When both sides have new commits, your edits are re-applied on top of the
+remote's and encrypted for the current recipients, so an edit made before
+pulling someone's rekey is kept. Only the value you ended with is sent, not the
+ones you wrote on the way there.
+
+If both sides changed a secret's value, or whom it is for, sync stops and exits
+non-zero until you pass `--prefer`, which settles only what both changed. Deleting
+a secret counts as changing both. Sync also stops at an edit that an earlier
+version of himitsu made, since that does not say whom the secret is for, and tells
+you how to settle it. Until then your secrets stay as they are and nothing is
+pushed, though changes you had not committed yet are now a local commit.
+
+Do not merge or rebase a store with plain git. Git merges ciphertext line by
+line, and under `pull.rebase` the "ours" in `git pull -X ours` is the *remote*
+side: local edits are dropped.
 
 See [Sync & Store Health](#sync--store-health) for the auto-commit / auto-push
 behavior, `--no-push`, and the `auto_pull` config switch.
@@ -683,7 +720,8 @@ himitsu git --all status       # all stores
 ### `himitsu check [store]`
 
 Verify that known store checkouts are up to date with their remotes. Exits
-non-zero when a checked store is behind its remote tracking branch.
+non-zero when a checked store is behind its remote tracking branch. Commits that
+were never pushed are reported too.
 
 ```bash
 himitsu check
@@ -894,12 +932,15 @@ clean for you.
 - **Auto-commit on every mutation.** `set`, `write`, `rekey`, `import`,
   `recipient add/rm`, etc. each produce a commit (`himitsu: <action>`) on
   success or `himitsu: FAILED: <action>: <error>` on failure -- the working
-  tree is never left dirty.
+  tree is not left dirty. If Git refuses the commit, as a hook can, the command
+  warns, and `himitsu sync` fails until the change can be committed.
 - **Auto-push on success.** When the commit lands and a remote is
   configured, himitsu also runs `git push`. Pass `--no-push` on `set`,
   `write`, or `import` to skip the push (handy for batch loads); the next
-  mutation without `--no-push` will flush everything.
-- **Explicit rekey.** `himitsu sync` pulls only. Pass `--rekey` after a
+  mutation without `--no-push` will flush everything. If the push fails, the
+  command still succeeds and prints a warning: the commit exists only on this
+  machine until `himitsu sync` delivers it.
+- **Explicit rekey.** `himitsu sync` does not rekey. Pass `--rekey` after a
   recipient or policy change; it rewrites only secrets with recipient drift.
   `himitsu rekey --force` intentionally rewrites every matched secret.
 - **Auto-pull (opt-in).** Set `auto_pull: true` (or `HIMITSU_AUTO_PULL=1`)
@@ -912,13 +953,16 @@ the following states:
 | State          | Meaning                                                              |
 |----------------|----------------------------------------------------------------------|
 | `synced`       | Local checkout matches the remote tracking branch.                   |
-| `behind N`     | Tracking branch is ahead of local by N commits -- run `himitsu sync`.|
+| `N behind`     | Tracking branch is ahead of local by N commits -- run `himitsu sync`.|
+| `N not pushed` | Local has N commits the remote lacks -- run `himitsu sync`.          |
 | `dirty`        | Working tree has uncommitted changes (rare; usually a manual edit).  |
-| `behind+dirty` | Both behind remote AND has local changes.                            |
 | `no remote`    | Repo exists but no remote -- run `himitsu remote add <slug>`.        |
 | `not pushed`   | Remote configured, tracking branch missing -- run `himitsu git push -u origin main`. |
 | `not git`      | Store directory is not a git repo (init bug, almost never happens).  |
 | `unknown`      | Status couldn't be determined; treat as a hint to investigate.       |
+
+`N behind`, `N not pushed` and `dirty` can apply together, as in
+`2 behind + 1 not pushed`.
 
 ## Demo & Recordings
 

@@ -83,7 +83,9 @@ pub fn run(args: TagArgs, ctx: &Context) -> Result<()> {
         ValidatedAction::Rm(removals) => apply_rm(&mut decoded.tags, &removals),
     }
 
-    let recipients = age::collect_recipients(&effective_store, recipients_path_override)?;
+    let meta = store::read_secret_meta(&effective_store, &secret_path)?;
+    let project_path = meta.written_for().unwrap_or(recipients_path_override);
+    let recipients = age::collect_recipients(&effective_store, project_path)?;
     if recipients.is_empty() {
         return Err(HimitsuError::Recipient(
             "no recipients found; run `himitsu init` or add recipients first".into(),
@@ -104,7 +106,13 @@ pub fn run(args: TagArgs, ctx: &Context) -> Result<()> {
 
     let new_plaintext = secret_value::encode(&sv);
     let new_ciphertext = age::encrypt(&new_plaintext, &recipients)?;
-    store::write_secret(&effective_store, &secret_path, &new_ciphertext)?;
+    store::write_secret(
+        &effective_store,
+        &secret_path,
+        &new_ciphertext,
+        &recipients,
+        project_path,
+    )?;
     println!("Updated tags for {secret_path}");
     Ok(())
 }

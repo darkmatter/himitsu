@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use ::age::x25519::Recipient;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 
@@ -18,10 +19,12 @@ use crate::proto;
 //
 //   value: ENC[age,<base64-encoded-age-ciphertext>]
 //   sops:
+//     version: 2
 //     created_at: '2024-01-10'
 //     lastmodified: '2024-01-15T10:23:45Z'
 //     age:
 //       - recipient: age1abc...
+//     project_recipients_path: team                 (optional)
 //     history:
 //       - modified_at: '2024-01-10T08:00:00Z'
 //         value: ENC[age,<base64-encoded-age-ciphertext>]
@@ -36,6 +39,12 @@ use crate::proto;
 
 /// Maximum number of historical versions retained per secret.
 const MAX_HISTORY: usize = 10;
+
+/// Envelope version. From 2 on, an envelope says who can read the secret: `age`
+/// has the keys it is encrypted for, and `project_recipients_path` where they are
+/// listed. Earlier ones have no version, and their `age` has the keys in the
+/// default folder, whoever the secret was for.
+const ENVELOPE_VERSION: u64 = 2;
 
 // ── Envelope types ─────────────────────────────────────────────────────────
 
@@ -88,12 +97,19 @@ pub struct AgeRecipientMeta {
 /// The `himitsu:` metadata block — always stored in plaintext.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HimitsuMeta {
+    /// [`ENVELOPE_VERSION`], or `None` in an envelope older than that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
     /// ISO 8601 date when this secret was first created.
     pub created_at: String,
     /// ISO 8601 datetime of the most recent write.
     pub lastmodified: String,
     /// Age recipients that can decrypt this secret.
     pub age: Vec<AgeRecipientMeta>,
+    /// The recipients directory of the project that this secret was written for,
+    /// if that project sets one. The store's own list applies otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_recipients_path: Option<String>,
     /// Previous versions, newest first, capped at [`MAX_HISTORY`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<HistoryEntry>,
@@ -115,6 +131,16 @@ pub struct SecretMeta {
     pub lastmodified: Option<String>,
     pub recipients: Vec<String>,
     pub version: Option<u64>,
+    pub project_recipients_path: Option<String>,
+}
+
+impl SecretMeta {
+    /// Whom this secret is for: the `project_path` that `collect_recipients` takes.
+    /// `None` if the file does not say, as those from earlier versions do not.
+    pub fn written_for(&self) -> Option<Option<&str>> {
+        self.version
+            .map(|_| self.project_recipients_path.as_deref())
+    }
 }
 
 /// Ciphertext plus legacy proto-envelope metadata recovered from older `.age`
@@ -123,6 +149,8 @@ pub struct SecretMeta {
 pub struct SecretPayload {
     pub ciphertext: Vec<u8>,
     pub legacy_environment: Option<String>,
+    /// Set if `ciphertext` is from a proto envelope that holds the value as it is,
+    /// without encryption.
     pub legacy_proto_envelope: bool,
 }
 
@@ -138,12 +166,15 @@ pub fn recipients_dir(store: &Path) -> PathBuf {
     store.join(".himitsu").join("recipients")
 }
 
-/// Path to the recipients directory, respecting an optional override.
-pub fn recipients_dir_with_override(store: &Path, override_path: Option<&str>) -> PathBuf {
-    match override_path {
-        Some(p) => store.join(p),
-        None => recipients_dir(store),
+/// Path to the recipients directory in `store`: `project_path`, which a project
+/// sets for its own secrets, or else the one that the store's config sets, or else
+/// the default.
+pub fn recipients_dir_with_override(store: &Path, project_path: Option<&str>) -> Result<PathBuf> {
+    if let Some(path) = project_path {
+        return Ok(store.join(path));
     }
+    let own = load_store_config(store)?.recipients_path;
+    Ok(own.map_or_else(|| recipients_dir(store), |path| store.join(path)))
 }
 
 /// Path to the store's own config file.
@@ -216,11 +247,19 @@ pub fn save_store_config(store: &Path, cfg: &StoreFileConfig) -> Result<()> {
 
 /// Write an encrypted secret to `.himitsu/secrets/<path>.yaml`.
 ///
+/// - Records `recipients`, which must be the ones it was encrypted for, and the
+///   `project_path` they were collected with: a later rekey goes by both.
 /// - On first write: sets `sops.created_at` to today's UTC date.
 /// - On subsequent writes: preserves `created_at` and pushes the previous
 ///   value into `sops.history` (capped at [`MAX_HISTORY`] entries).
 /// - Also removes any legacy `.age` file at the same path, if present.
-pub fn write_secret(store: &Path, secret_path: &str, ciphertext: &[u8]) -> Result<()> {
+pub fn write_secret(
+    store: &Path,
+    secret_path: &str,
+    ciphertext: &[u8],
+    recipients: &[Recipient],
+    project_path: Option<&str>,
+) -> Result<()> {
     let yaml_path = secrets_dir(store).join(format!("{secret_path}.yaml"));
 
     // Preserve metadata from any existing envelope.
@@ -240,18 +279,21 @@ pub fn write_secret(store: &Path, secret_path: &str, ciphertext: &[u8]) -> Resul
         (today(), vec![])
     };
 
-    // Collect recipient public keys for the sops metadata (informational).
-    let age = collect_recipient_strings(store)
-        .into_iter()
-        .map(|r| AgeRecipientMeta { recipient: r })
+    let age = recipients
+        .iter()
+        .map(|r| AgeRecipientMeta {
+            recipient: r.to_string(),
+        })
         .collect();
 
     let envelope = SecretEnvelope {
         value: EncValue(ciphertext.to_vec()),
         himitsu: HimitsuMeta {
+            version: Some(ENVELOPE_VERSION),
             created_at,
             lastmodified: utc_datetime(),
             age,
+            project_recipients_path: project_path.map(str::to_string),
             history,
         },
     };
@@ -297,10 +339,10 @@ pub fn read_secret_payload(store: &Path, secret_path: &str) -> Result<SecretPayl
             && !envelope.ciphertext.is_empty()
         {
             return Ok(SecretPayload {
-                ciphertext: envelope.ciphertext,
                 legacy_environment: (!envelope.environment.is_empty())
                     .then_some(envelope.environment),
-                legacy_proto_envelope: true,
+                legacy_proto_envelope: !envelope.ciphertext.starts_with(b"age-encryption.org/"),
+                ciphertext: envelope.ciphertext,
             });
         }
         return Ok(SecretPayload {
@@ -328,7 +370,8 @@ pub fn read_secret_meta(store: &Path, secret_path: &str) -> Result<SecretMeta> {
                 .into_iter()
                 .map(|r| r.recipient)
                 .collect(),
-            version: None,
+            version: envelope.himitsu.version,
+            project_recipients_path: envelope.himitsu.project_recipients_path,
         });
     }
     Ok(SecretMeta::default())
@@ -387,11 +430,9 @@ pub fn rename_secret(store: &Path, from: &str, to: &str) -> Result<()> {
     let renamed = SecretEnvelope {
         value: envelope.value,
         himitsu: HimitsuMeta {
-            created_at: envelope.himitsu.created_at,
             // Touch lastmodified so consumers can see the rename event.
             lastmodified: utc_datetime(),
-            age: envelope.himitsu.age,
-            history: envelope.himitsu.history,
+            ..envelope.himitsu
         },
     };
 
@@ -455,41 +496,6 @@ fn read_envelope(path: &Path) -> Result<SecretEnvelope> {
             path.display()
         ))
     })
-}
-
-/// Collect recipient public key strings from all `.pub` files in the store.
-///
-/// Walks both the current flat layout and any legacy group subdirectories so
-/// that stores mid-migration still produce the complete recipient set.
-fn collect_recipient_strings(store: &Path) -> Vec<String> {
-    let mut out = vec![];
-    collect_pub_strings_recursive(&recipients_dir(store), &mut out);
-    out.sort();
-    out.dedup();
-    out
-}
-
-fn collect_pub_strings_recursive(dir: &Path, out: &mut Vec<String>) {
-    if !dir.exists() {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let ft = entry.file_type().ok();
-        if ft.as_ref().map(|t| t.is_dir()).unwrap_or(false) {
-            collect_pub_strings_recursive(&path, out);
-        } else if path.extension().is_some_and(|e| e == "pub")
-            && let Ok(s) = std::fs::read_to_string(&path)
-        {
-            let trimmed = s.trim().to_string();
-            if !trimmed.is_empty() {
-                out.push(trimmed);
-            }
-        }
-    }
 }
 
 fn collect_paths_recursive(dir: &Path, prefix: &str, paths: &mut Vec<String>) -> Result<()> {
@@ -585,14 +591,13 @@ pub struct SecretStore {
 impl SecretStore {
     /// Open a secret store, resolving directory paths once.
     ///
-    /// `recipients_path_override` comes from `Context.recipients_path` (which
-    /// itself was loaded from store config or project config at dispatch time).
-    pub fn open(store: &Path, recipients_path_override: Option<&str>) -> Self {
-        Self {
+    /// `project_path` comes from `Context.recipients_path`.
+    pub fn open(store: &Path, project_path: Option<&str>) -> Result<Self> {
+        Ok(Self {
             root: store.to_path_buf(),
             secrets: secrets_dir(store),
-            recipients: recipients_dir_with_override(store, recipients_path_override),
-        }
+            recipients: recipients_dir_with_override(store, project_path)?,
+        })
     }
 
     /// The store root path.
@@ -626,8 +631,20 @@ impl SecretStore {
     }
 
     /// Write (encrypt) a secret to the store.
-    pub fn write_secret(&self, secret_path: &str, ciphertext: &[u8]) -> Result<()> {
-        write_secret(&self.root, secret_path, ciphertext)
+    pub fn write_secret(
+        &self,
+        secret_path: &str,
+        ciphertext: &[u8],
+        recipients: &[Recipient],
+        project_path: Option<&str>,
+    ) -> Result<()> {
+        write_secret(
+            &self.root,
+            secret_path,
+            ciphertext,
+            recipients,
+            project_path,
+        )
     }
 
     /// Delete a secret from the store.
@@ -674,7 +691,7 @@ mod tests {
     fn write_and_read_secret() {
         let store = make_store();
         let data = b"hello world";
-        write_secret(store.path(), "prod/API_KEY", data).unwrap();
+        write_secret(store.path(), "prod/API_KEY", data, &[], None).unwrap();
         let read_back = read_secret(store.path(), "prod/API_KEY").unwrap();
         assert_eq!(read_back, data);
     }
@@ -682,7 +699,7 @@ mod tests {
     #[test]
     fn write_creates_yaml_file() {
         let store = make_store();
-        write_secret(store.path(), "prod/API_KEY", b"secret").unwrap();
+        write_secret(store.path(), "prod/API_KEY", b"secret", &[], None).unwrap();
         assert!(
             store
                 .path()
@@ -694,7 +711,7 @@ mod tests {
     #[test]
     fn yaml_file_contains_enc_prefix() {
         let store = make_store();
-        write_secret(store.path(), "prod/KEY", b"val").unwrap();
+        write_secret(store.path(), "prod/KEY", b"val", &[], None).unwrap();
         let content =
             std::fs::read_to_string(store.path().join(".himitsu/secrets/prod/KEY.yaml")).unwrap();
         assert!(content.contains("ENC[age,"), "content: {content}");
@@ -705,12 +722,12 @@ mod tests {
     #[test]
     fn second_write_preserves_created_at_and_adds_history() {
         let store = make_store();
-        write_secret(store.path(), "prod/KEY", b"v1").unwrap();
+        write_secret(store.path(), "prod/KEY", b"v1", &[], None).unwrap();
         let after_first =
             read_envelope(&store.path().join(".himitsu/secrets/prod/KEY.yaml")).unwrap();
         let created = after_first.himitsu.created_at.clone();
 
-        write_secret(store.path(), "prod/KEY", b"v2").unwrap();
+        write_secret(store.path(), "prod/KEY", b"v2", &[], None).unwrap();
         let after_second =
             read_envelope(&store.path().join(".himitsu/secrets/prod/KEY.yaml")).unwrap();
 
@@ -727,10 +744,35 @@ mod tests {
     }
 
     #[test]
+    fn envelope_says_whom_the_secret_is_for() {
+        let store = make_store();
+        let check = |path: &str, expected: Option<Option<&str>>| {
+            let meta = read_secret_meta(store.path(), path).unwrap();
+            assert_eq!(meta.written_for(), expected);
+        };
+        write_secret(store.path(), "k", b"v", &[], None).unwrap();
+        check("k", Some(None));
+        write_secret(store.path(), "k", b"v", &[], Some("team")).unwrap();
+        check("k", Some(Some("team")));
+        rename_secret(store.path(), "k", "renamed").unwrap();
+        check("renamed", Some(Some("team")));
+
+        // Earlier versions write neither of the two fields.
+        let file = secrets_dir(store.path()).join("renamed.yaml");
+        let envelope = std::fs::read_to_string(&file).unwrap();
+        let lines = envelope.lines();
+        let old: Vec<&str> = lines
+            .filter(|line| !line.contains("version:") && !line.contains("project_"))
+            .collect();
+        std::fs::write(&file, old.join("\n")).unwrap();
+        check("renamed", None);
+    }
+
+    #[test]
     fn history_is_capped_at_max() {
         let store = make_store();
         for i in 0..=(MAX_HISTORY + 2) {
-            write_secret(store.path(), "k", format!("v{i}").as_bytes()).unwrap();
+            write_secret(store.path(), "k", format!("v{i}").as_bytes(), &[], None).unwrap();
         }
         let env = read_envelope(&store.path().join(".himitsu/secrets/k.yaml")).unwrap();
         assert_eq!(env.himitsu.history.len(), MAX_HISTORY);
@@ -771,7 +813,7 @@ mod tests {
     #[test]
     fn delete_secret_removes_yaml_file() {
         let store = make_store();
-        write_secret(store.path(), "test/KEY", b"data").unwrap();
+        write_secret(store.path(), "test/KEY", b"data", &[], None).unwrap();
         assert!(read_secret(store.path(), "test/KEY").is_ok());
         delete_secret(store.path(), "test/KEY").unwrap();
         assert!(read_secret(store.path(), "test/KEY").is_err());
@@ -780,7 +822,7 @@ mod tests {
     #[test]
     fn read_secret_meta_returns_created_at() {
         let store = make_store();
-        write_secret(store.path(), "prod/KEY", b"val").unwrap();
+        write_secret(store.path(), "prod/KEY", b"val", &[], None).unwrap();
         let meta = read_secret_meta(store.path(), "prod/KEY").unwrap();
         assert!(meta.created_at.is_some());
         let date = meta.created_at.unwrap();
@@ -790,14 +832,20 @@ mod tests {
     #[test]
     fn recipients_dir_with_override_uses_custom_path() {
         let tmp = tempfile::tempdir().unwrap();
-        let custom = recipients_dir_with_override(tmp.path(), Some("custom/recipients"));
-        assert_eq!(custom, tmp.path().join("custom/recipients"));
+        let dir = |project| recipients_dir_with_override(tmp.path(), project).unwrap();
+        assert_eq!(dir(Some("project")), tmp.path().join("project"));
+
+        // The project's setting wins over the store's own.
+        std::fs::create_dir(tmp.path().join(".himitsu")).unwrap();
+        std::fs::write(store_config_path(tmp.path()), "recipients_path: own\n").unwrap();
+        assert_eq!(dir(Some("project")), tmp.path().join("project"));
+        assert_eq!(dir(None), tmp.path().join("own"));
     }
 
     #[test]
     fn recipients_dir_with_override_none_uses_default() {
         let tmp = tempfile::tempdir().unwrap();
-        let default = recipients_dir_with_override(tmp.path(), None);
+        let default = recipients_dir_with_override(tmp.path(), None).unwrap();
         assert_eq!(default, recipients_dir(tmp.path()));
     }
 

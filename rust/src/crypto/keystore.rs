@@ -177,7 +177,7 @@ fn probe_recipient_pubkeys(
     };
     for entry in rd.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             probe_recipient_pubkeys(_base, &path, primary_pubkey, identities);
             continue;
         }
