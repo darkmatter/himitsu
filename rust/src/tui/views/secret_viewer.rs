@@ -299,12 +299,6 @@ impl SecretViewerView {
     /// `self.path` is updated to the new value so subsequent reveal/copy/
     /// rekey actions target the right file.
     fn persist_edited(&mut self, doc: &str) -> crate::error::Result<String> {
-        // The document is for whoever the secret was for when it was opened.
-        let current = store::read_secret_payload(&self.store_path, &self.path)?;
-        if (self.editing.take()).is_some_and(|opened| opened != current.ciphertext) {
-            return Err(HimitsuError::ChangedMeanwhile(self.path.clone()));
-        }
-
         let parsed = parse_edit_doc(doc)
             .map_err(|e| HimitsuError::InvalidReference(format!("edit: {e}")))?;
 
@@ -345,6 +339,13 @@ impl SecretViewerView {
         };
         let wire = secret_value::encode(&sv);
         let ciphertext = age::encrypt(&wire, &recipients)?;
+
+        // Checked last, so that hardly any time is left for the secret, or whom it
+        // is for, to change before it is written.
+        let current = store::read_secret_payload(&self.store_path, &self.path)?;
+        if (self.editing.take()).is_some_and(|opened| opened != current.ciphertext) {
+            return Err(HimitsuError::ChangedMeanwhile(self.path.clone()));
+        }
 
         // Scope the mutation chain to the secret's own store (the viewer may
         // be showing a secret from a different store than the ambient
