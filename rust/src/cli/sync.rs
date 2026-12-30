@@ -92,7 +92,7 @@ fn chosen_stores(slug: Option<&str>, ctx: &Context) -> Result<Vec<Context>> {
         if !store.exists() {
             return Err(HimitsuError::StoreNotFound(slug));
         }
-        if is_selected && store != ctx.store {
+        if is_selected && store.canonicalize()? != ctx.store.canonicalize()? {
             return Err(HimitsuError::InvalidReference(format!(
                 "{slug} is not the store that `--remote`, `--project` or `--store` selects"
             )));
@@ -335,11 +335,15 @@ fn merge_paths(
     //
     // A key in the keychain is found by its public key. Between them, the two
     // checkouts have every one that any version lists, in whichever folder.
-    let identities = keystore::load_identities(&ctx.key_provider, &ctx.data_dir, Some(scratch))?;
     let names: BTreeSet<&str> = changed
         .iter()
         .filter_map(|path| secret_name(path))
         .collect();
+    let identities = if names.is_empty() {
+        Vec::new()
+    } else {
+        keystore::load_identities(&ctx.key_provider, &ctx.data_dir, Some(scratch))?
+    };
     let mut unclear = Vec::new();
     for name in names {
         match merge_secret(name, [before, local, next], &identities, prefer)? {

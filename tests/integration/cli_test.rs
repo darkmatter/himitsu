@@ -3914,6 +3914,26 @@ fn sync_of_two_different_stores_fails() {
         let synced = mac.run(&[&select[..], &["sync"]].concat());
         synced.success().stdout("acme/vault: pulled\n");
     }
+    // The same store by another path.
+    let path = path.join("../vault");
+    mac.run(&["--store", path.to_str().unwrap(), "sync", "acme/vault"])
+        .success();
+}
+
+#[test]
+fn sync_needs_no_key_to_carry_over_a_recipient() {
+    let (bare, mac, other) = two_machines();
+    let laptop = Machine::new(&bare);
+    other.run(&["set", "prod/OTHER", "x"]).success();
+    let key = laptop.public_key();
+    mac.run(&["recipient", "add", "laptop", "--age-key", &key])
+        .success();
+
+    std::fs::remove_file(mac.0.path().join("share/key")).unwrap();
+    mac.run(&["sync"]).success();
+    other.run(&["sync"]).success();
+    let added = other.store().join(".himitsu/recipients/laptop.pub");
+    assert!(added.exists());
 }
 
 #[test]
