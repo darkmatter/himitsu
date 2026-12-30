@@ -45,8 +45,8 @@ impl<'a> IdentityResolver<'a> {
         // A store config that does not parse must not keep its secrets from being read.
         let recipients_dir =
             crate::remote::store::recipients_dir_with_override(self.store, self.recipients_path)
-                .ok()
-                .filter(|dir| dir.exists());
+                .unwrap_or_else(|_| crate::remote::store::recipients_dir(self.store));
+        let recipients_dir = recipients_dir.exists().then_some(recipients_dir);
         crate::crypto::keystore::load_identities(
             self.key_provider,
             self.data_dir,
