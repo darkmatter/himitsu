@@ -50,10 +50,10 @@
     age = { version = "0.11", features = ["armor"] }
     clap = { version = "4", features = ["derive"] }
     clap_complete = "4"
-    dirs = "5"
-    pbjson-types = "0.7"
-    prost = "0.13"
-    prost-types = "0.13"
+    dirs = "7"
+    pbjson-types = "0.9"
+    prost = "0.14"
+    prost-types = "0.14"
 
     secrecy = "0.10"
     serde = { version = "1", features = ["derive"] }
@@ -80,7 +80,7 @@
     tempfile = "3"
 
 [build-dependencies]
-    prost-build = "0.13"
+    prost-build = "0.14"
 
 [dev-dependencies]
     assert_cmd = "2"
