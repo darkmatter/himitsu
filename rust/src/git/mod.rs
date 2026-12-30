@@ -378,12 +378,18 @@ pub fn outdated_submodules(cwd: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Returns true when the branch that is checked out at `cwd` has commits that no
-/// branch on origin has. It does not need an upstream for that.
+/// Returns true when the checkout at `cwd` has commits that no branch on origin
+/// has. It does not need an upstream for that.
+///
+/// Without a branch, only commits that another remote has count. The others can be
+/// ones that a submodule is pinned to, and Git holds back those that no remote has.
 pub fn has_unpushed_commits(cwd: &Path) -> bool {
-    let unpushed = ["rev-list", "--count", "HEAD", "--not", "--remotes=origin"];
-    run(&["symbolic-ref", "--quiet", "HEAD"], cwd).is_ok()
-        && run(&unpushed, cwd).is_ok_and(|count| count.trim() != "0")
+    let is_missing_on = |remotes: &str| {
+        run(&["rev-list", "--count", "HEAD", "--not", remotes], cwd)
+            .is_ok_and(|count| count.trim() != "0")
+    };
+    let is_on_branch = run(&["symbolic-ref", "--quiet", "HEAD"], cwd).is_ok();
+    is_missing_on("--remotes=origin") && (is_on_branch || !is_missing_on("--remotes"))
 }
 
 /// Move the repo at `cwd` from detached HEAD onto its default branch, but

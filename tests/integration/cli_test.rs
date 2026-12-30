@@ -4304,6 +4304,34 @@ fn a_submodule_commit_on_no_branch_holds_back_the_store() {
         mac.run(args).stderr(predicate::str::contains("not pushed"));
         assert_eq!(recorded(), before);
     }
+
+    // Others do not get the submodule from a fork.
+    let fork = TempDir::new().unwrap();
+    git_in(fork.path(), &["init", "--bare", "-b", "main"]);
+    let url = fork.path().to_string_lossy();
+    mac.git(&["-C", path, "remote", "add", "fork", &url]);
+    mac.git(&["-C", path, "push", "fork", "HEAD:refs/heads/main"]);
+    mac.run(&["sync"])
+        .failure()
+        .stderr(predicate::str::contains("submodule"));
+    assert_eq!(recorded(), before);
+}
+
+#[test]
+fn a_submodule_pinned_to_a_commit_that_left_its_branch_does_not_hold_back_the_store() {
+    let (_bare, mac, other) = two_machines();
+    let path = ".himitsu/secrets/shared";
+    let shared = submodule_that_moved_on(&mac, &other, path);
+    mac.git(&["-C", path, "checkout", "--detach"]);
+    git_in(shared.path(), &["update-ref", "refs/heads/main", "main~"]);
+    mac.git(&["-C", path, "fetch"]);
+
+    mac.run(&["set", "prod/API_KEY", "new"])
+        .success()
+        .stderr(predicate::str::contains("submodule").not());
+    other.git(&["fetch", "--no-recurse-submodules"]);
+    other.git(&["merge", "--ff-only", "origin/main"]);
+    other.assert_reads("prod/API_KEY", "new");
 }
 
 #[test]
