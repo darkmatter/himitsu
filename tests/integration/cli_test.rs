@@ -229,7 +229,7 @@ fn collect_file_hashes(root: &Path) -> BTreeMap<PathBuf, String> {
                 let hash = Sha256::digest(&bytes);
                 out.insert(
                     path.strip_prefix(base).unwrap().to_path_buf(),
-                    format!("{hash:x}"),
+                    hash.iter().map(|b| format!("{b:02x}")).collect::<String>(),
                 );
             }
         }
